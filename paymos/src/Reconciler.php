@@ -1,4 +1,11 @@
 <?php
+/**
+ * Scheduled reconciler for Paymos unpaid invoices and pending refunds.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
@@ -8,12 +15,17 @@ use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\StatusMapper;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * Safety net for a webhook the server retried into a downed shop. Selects orders
  * still awaiting Paymos payment past a grace window, pulls each invoice from the
- * API, and funnels the result through the SAME OrderMapper (via
- * CallbackProcessor::applyTrustedInvoice) so the roll-back guard and AmountGuard
- * still apply. Throttled (50 rows / 24h window) and skips terminal orders.
+ * API using that order's shop-scoped credentials, and funnels the result through
+ * the SAME OrderMapper (via CallbackProcessor::applyTrustedInvoice) so the
+ * roll-back guard and AmountGuard still apply. Throttled (50 rows / 24h window)
+ * and skips terminal orders.
  */
 final class Reconciler
 {
@@ -26,14 +38,24 @@ final class Reconciler
     /** @var callable|null */
     private $clientFactory;
 
+    /** @var RefundAdapter|null */
     private $refundAdapter;
 
-    public function __construct(InvoiceStoreInterface $store, PrestaShopAdapterInterface $prestashop, ?callable $clientFactory = null, ?RefundAdapter $refundAdapter = null)
-    {
+    /** @var callable|null */
+    private $settingsResolver;
+
+    public function __construct(
+        InvoiceStoreInterface $store,
+        PrestaShopAdapterInterface $prestashop,
+        ?callable $clientFactory = null,
+        ?RefundAdapter $refundAdapter = null,
+        ?callable $settingsResolver = null
+    ) {
         $this->store = $store;
         $this->prestashop = $prestashop;
         $this->clientFactory = $clientFactory;
         $this->refundAdapter = $refundAdapter;
+        $this->settingsResolver = $settingsResolver;
     }
 
     /**
@@ -46,19 +68,30 @@ final class Reconciler
 
         foreach ($this->store->findUnpaidRecent(50, $now - 86400) as $row) {
             try {
+                $rowSettings = $this->settingsForRow($row, $settings);
                 if (InvoiceCreation::isPending($row)) {
-                    $recover = function () use ($row, $settings): array {
+                    $recover = function () use ($row, $rowSettings): array {
                         $fresh = $this->store->findByExternalOrderId((string) $row['external_order_id']);
-                        if (!is_array($fresh)) { throw new \RuntimeException('Paymos creation intent disappeared.'); }
-                        return InvoiceCreation::recover($fresh, $this->store,
-                            $this->client((string) $fresh['environment'], $settings), function (): void {
-                                if (method_exists($this->prestashop, 'assertOrderLockOwned')) { $this->prestashop->assertOrderLockOwned(); }
-                            });
+                        if (!is_array($fresh)) {
+                            throw new \RuntimeException('Paymos creation intent disappeared.');
+                        }
+                        return InvoiceCreation::recover(
+                            $fresh,
+                            $this->store,
+                            $this->client((string) $fresh['environment'], $rowSettings),
+                            function (): void {
+                                if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
+                                    $this->prestashop->assertOrderLockOwned();
+                                }
+                            }
+                        );
                     };
                     $row = method_exists($this->prestashop, 'withOrderLock')
-                        ? $this->prestashop->withOrderLock((int) $row['id_order'], $recover) : $recover();
+                        ? $this->prestashop->withOrderLock((int) $row['id_order'], $recover)
+                        : $recover();
                 }
-                $invoice = $this->client((string) $row['environment'], $settings)
+
+                $invoice = $this->client((string) $row['environment'], $rowSettings)
                     ->invoices()->get((string) $row['paymos_invoice_id']);
 
                 if (!$this->snapshotMatches($row, $invoice)) {
@@ -69,12 +102,19 @@ final class Reconciler
                     continue;
                 }
 
+                // Invoices still in awaiting_client / created are valid and not
+                // mismatched — simply skip them cleanly until state advances.
+                $status = $this->field($invoice, array('status'));
+                if (StatusMapper::invoiceAction('', $status) === StatusMapper::ACTION_IGNORE) {
+                    continue;
+                }
+
                 $applied = (new CallbackProcessor($this->prestashop, $this->store, new InMemoryEventStore(), $this->clientFactory))
                     ->applyTrustedInvoice($invoice, $row, $now);
                 if ($applied) {
                     $count++;
                 }
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $this->prestashop->log('Paymos reconcile failed.', array(
                     'error' => $e->getMessage(),
                     'row' => $row,
@@ -86,37 +126,84 @@ final class Reconciler
     }
 
     /**
-     * @param array<string, mixed> $row
-     * @param array<string, mixed> $invoice
+     * @param array<string, mixed>  $row
+     * @param array<string, string> $fallbackSettings
+     * @return array<string, string>
      */
-    private function snapshotMatches(array $row, array $invoice)
+    private function settingsForRow(array $row, array $fallbackSettings)
     {
-        return $this->matches((string) $row['project_id'], $this->field($invoice, array('project_id')))
-            && $this->matches((string) $row['external_order_id'], $this->field($invoice, array('order', 'external_id')))
-            && $this->amountMatches((string) $row['amount'], $this->field($invoice, array('order', 'amount')))
-            && $this->matches(strtoupper((string) $row['currency']), strtoupper($this->field($invoice, array('order', 'currency'))))
-            && StatusMapper::invoiceAction('', $this->field($invoice, array('status'))) !== StatusMapper::ACTION_IGNORE;
-    }
+        if ($this->settingsResolver === null) {
+            return $fallbackSettings;
+        }
 
-    private function matches($expected, $actual)
-    {
-        $expected = trim((string) $expected);
-        $actual = trim((string) $actual);
+        $orderId = isset($row['id_order']) ? (int) $row['id_order'] : 0;
+        if ($orderId <= 0) {
+            return $fallbackSettings;
+        }
 
-        return $expected === '' || $actual === '' || $expected === $actual;
+        $order = $this->prestashop->getOrder($orderId);
+        $idShop = isset($order['id_shop']) ? (int) $order['id_shop'] : 0;
+        if ($idShop <= 0) {
+            return $fallbackSettings;
+        }
+
+        $resolved = call_user_func($this->settingsResolver, $idShop);
+
+        return is_array($resolved) ? $resolved : $fallbackSettings;
     }
 
     /**
-     * Decimal-safe amount comparison. The server trims trailing zeros on the
-     * wire ("100.00" -> "100"), so a raw string compare would reject most paid
-     * invoices — exactly as reverse-verify already handles it via AmountGuard.
+     * Fail-closed verification that the API invoice strictly matches the stored
+     * snapshot on invoice_id, project_id, external_order_id, amount, currency,
+     * and strict boolean is_test environment.
+     *
+     * @param array<string, mixed> $row
+     * @param array<string, mixed> $invoice
      */
-    private function amountMatches($expected, $actual)
+    private function snapshotMatches(array $row, array $invoice): bool
+    {
+        $environment = isset($row['environment']) && is_string($row['environment']) ? trim($row['environment']) : '';
+        if (!in_array($environment, array('sandbox', 'live'), true)) {
+            return false;
+        }
+        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])) {
+            return false;
+        }
+        if ($invoice['is_test'] !== ($environment === 'sandbox')) {
+            return false;
+        }
+
+        return $this->matches($row['paymos_invoice_id'] ?? '', $this->field($invoice, array('invoice_id')))
+            && $this->matches($row['project_id'] ?? '', $this->field($invoice, array('project_id')))
+            && $this->matches($row['external_order_id'] ?? '', $this->field($invoice, array('order', 'external_id')))
+            && $this->amountMatches($row['amount'] ?? '', $this->field($invoice, array('order', 'amount')))
+            && $this->matches(strtoupper((string) ($row['currency'] ?? '')), strtoupper($this->field($invoice, array('order', 'currency'))));
+    }
+
+    private function matches($expected, $actual): bool
     {
         $expected = trim((string) $expected);
         $actual = trim((string) $actual);
 
-        return $expected === '' || $actual === '' || AmountGuard::amountsEqual($expected, $actual);
+        return $expected !== '' && $actual !== '' && $expected === $actual;
+    }
+
+    /**
+     * Fail-closed decimal-safe positive amount comparison. The server trims
+     * trailing zeros on the wire ("100.00" -> "100").
+     */
+    private function amountMatches($expected, $actual): bool
+    {
+        $expectedNorm = AmountGuard::normalizeDecimal((string) $expected);
+        $actualNorm = AmountGuard::normalizeDecimal((string) $actual);
+        if ($expectedNorm === null || $expectedNorm === '0' || $expectedNorm[0] === '-') {
+            return false;
+        }
+        if ($actualNorm === null || $actualNorm === '0' || $actualNorm[0] === '-') {
+            return false;
+        }
+
+        return $expectedNorm === $actualNorm;
     }
 
     /**
@@ -125,17 +212,17 @@ final class Reconciler
     private function client($environment, array $settings)
     {
         if ($this->clientFactory !== null) {
-            return call_user_func($this->clientFactory, $environment);
+            return call_user_func($this->clientFactory, $environment, $settings);
         }
 
-        return new Client(Config::fromSettings($settings)->clientConfigForEnvironment($environment));
+        return new Client(Config::fromSettingsForEnvironment($settings, $environment)->clientConfigForEnvironment($environment));
     }
 
     /**
      * @param array<string, mixed> $payload
-     * @param array<int, string> $path
+     * @param array<int, string>   $path
      */
-    private function field(array $payload, array $path)
+    private function field(array $payload, array $path): string
     {
         $current = $payload;
         foreach ($path as $segment) {

@@ -1,8 +1,19 @@
 <?php
+/**
+ * PSR-4 autoloader for PaymosPrestaShop classes and vendored Paymos PHP SDK.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /**
  * Registers a PSR-4 style autoloader for the PrestaShop module classes

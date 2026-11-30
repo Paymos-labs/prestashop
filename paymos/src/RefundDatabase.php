@@ -1,12 +1,24 @@
 <?php
+/**
+ * Master-connection database adapter for Paymos refund stores.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /** Refund reads always use the master connection without the query cache. */
 final class RefundDatabase implements DbInterface
 {
+    /** @var \Db */
     private $db;
 
     public function __construct($db = null)
@@ -45,7 +57,20 @@ final class RefundDatabase implements DbInterface
 
     public function insert($table, array $row)
     {
-        if (!$this->db->insert($table, $row, true, false, \Db::INSERT, false)) {
+        $escaped = array();
+        foreach ($row as $column => $value) {
+            if ($value === null) {
+                $escaped[$column] = array('type' => 'sql', 'value' => 'NULL');
+            } elseif (is_bool($value)) {
+                $escaped[$column] = (int) $value;
+            } elseif (is_int($value) || is_float($value)) {
+                $escaped[$column] = $value;
+            } else {
+                $escaped[$column] = $this->escape((string) $value);
+            }
+        }
+
+        if (!$this->db->insert($table, $escaped, false, false, \Db::INSERT, false)) {
             throw new \RuntimeException('refund_database_insert_failed');
         }
         return true;
@@ -53,6 +78,6 @@ final class RefundDatabase implements DbInterface
 
     public function escape($value)
     {
-        return $this->db->escape((string) $value, true);
+        return (string) $this->db->escape((string) $value, true);
     }
 }

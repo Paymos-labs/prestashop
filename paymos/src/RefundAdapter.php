@@ -1,11 +1,17 @@
 <?php
+/**
+ * Refund coordinator adapter bridging Paymos SDK refunds and PrestaShop orders.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
 use Paymos\Client;
-use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\CredentialSet;
 use Paymos\Plugin\EffectClaim;
 use Paymos\Plugin\NativeProjectionResult;
@@ -15,11 +21,22 @@ use Paymos\Plugin\RefundIntent;
 use Paymos\Plugin\RefundStates;
 use Paymos\Plugin\VerifiedRefund;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 final class RefundAdapter implements NativeRefundProjectorInterface
 {
+    /** @var RefundIntentStore */
     private $store;
+
+    /** @var object */
     private $native;
+
+    /** @var callable */
     private $credentials;
+
+    /** @var callable */
     private $clientFactory;
 
     public function __construct(RefundIntentStore $store, $native, callable $credentials, callable $clientFactory)
@@ -35,11 +52,19 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $db = new RefundDatabase();
         RefundIntentStore::install($db);
         $store = new RefundIntentStore($db);
-        return new self($store, new RefundNativePlatform($store),
-            static function ($environment) use ($module) { return $module->paymosRefundCredentials($environment); },
-            static function ($environment) use ($module) {
-                return new Client(Config::fromSettings($module->paymosSettings())->clientConfigForEnvironment($environment));
-            });
+        return new self(
+            $store,
+            new RefundNativePlatform($store),
+            static function ($environment, $idShop = null) use ($module) {
+                return $module->paymosRefundCredentials($environment, $idShop);
+            },
+            static function ($environment, $idShop = null) use ($module) {
+                return new Client(
+                    Config::fromSettingsForEnvironment($module->paymosSettings($idShop), $environment)
+                        ->clientConfigForEnvironment($environment)
+                );
+            }
+        );
     }
 
     /** Called only by protected admin entries; amounts never enter the provider payload. */
@@ -58,19 +83,30 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     || ($nativeDraft !== null && $intent->fullDraft() !== $nativeDraft)) {
                     throw new \RuntimeException('refund_request_conflict');
                 }
-                $this->requireCapability($intent->environment(), $intent->projectId());
+                $this->requireCapability($intent->environment(), $intent->projectId(), $this->shopIdForIntent($intent));
             } else {
                 $snapshot = $this->native->snapshot($orderId);
-                $this->requireCapability($snapshot['environment'], $snapshot['project_id']);
+                $idShop = isset($snapshot['id_shop']) && (int) $snapshot['id_shop'] > 0 ? (int) $snapshot['id_shop'] : null;
+                $this->requireCapability($snapshot['environment'], $snapshot['project_id'], $idShop);
                 $this->store->assertNewActionAllowed('prestashop:' . $orderId);
                 $draft = $mode === 'full' ? ($nativeDraft ?: $this->native->fullDraft($snapshot)) : null;
-                $intent = new RefundIntent(array('operation_id' => RefundIntentStore::uuid(), 'request_token' => $token,
-                    'installation_id' => $installation, 'platform' => 'prestashop', 'native_payment_key' => 'prestashop:' . $orderId,
-                    'invoice_id' => $snapshot['invoice_id'], 'project_id' => $snapshot['project_id'],
-                    'environment' => $snapshot['environment'], 'mode' => $mode, 'full_draft' => $draft,
-                    'native_identity' => $snapshot));
+                $intent = new RefundIntent(array(
+                    'operation_id' => RefundIntentStore::uuid(),
+                    'request_token' => $token,
+                    'installation_id' => $installation,
+                    'platform' => 'prestashop',
+                    'native_payment_key' => 'prestashop:' . $orderId,
+                    'invoice_id' => $snapshot['invoice_id'],
+                    'project_id' => $snapshot['project_id'],
+                    'environment' => $snapshot['environment'],
+                    'mode' => $mode,
+                    'full_draft' => $draft,
+                    'native_identity' => $snapshot,
+                ));
                 $reason = $this->preflight($intent);
-                if ($reason !== null) { throw new \RuntimeException($reason); }
+                if ($reason !== null) {
+                    throw new \RuntimeException($reason);
+                }
                 $intent = $this->store->createIntent($intent);
             }
             $this->coordinator($intent)->submit($intent->operationId());
@@ -79,13 +115,15 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         });
     }
 
-    private function requireCapability(string $environment, string $projectId): array
+    private function requireCapability(string $environment, string $projectId, ?int $idShop = null): array
     {
-        $values = call_user_func($this->credentials, $environment);
+        $values = call_user_func($this->credentials, $environment, $idShop);
         if (!CredentialSet::hasCapability($values, 'invoice_refunds_v1') || ($values['refund_contract_version'] ?? null) !== 1) {
             throw new \RuntimeException('refund_reconnect_required');
         }
-        if (($values['project_id'] ?? '') !== $projectId) { throw new \RuntimeException('refund_project_changed'); }
+        if (($values['project_id'] ?? '') !== $projectId) {
+            throw new \RuntimeException('refund_project_changed');
+        }
         return $values;
     }
 
@@ -93,16 +131,17 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         return $this->store->withPaymentLock('prestashop:' . $orderId, function () use ($orderId) {
             $snapshot = $this->native->snapshot($orderId);
-            $this->requireCapability($snapshot['environment'], $snapshot['project_id']);
-            $client = call_user_func($this->clientFactory, $snapshot['environment']);
+            $idShop = isset($snapshot['id_shop']) && (int) $snapshot['id_shop'] > 0 ? (int) $snapshot['id_shop'] : null;
+            $this->requireCapability($snapshot['environment'], $snapshot['project_id'], $idShop);
+            $client = call_user_func($this->clientFactory, $snapshot['environment'], $idShop);
             $invoice = $client->invoices()->get($snapshot['invoice_id']);
             if (($invoice['invoice_id'] ?? '') !== $snapshot['invoice_id'] || ($invoice['project_id'] ?? '') !== $snapshot['project_id']
                 || ($invoice['is_test'] ?? null) !== ($snapshot['environment'] === 'sandbox')
-                || (array_key_exists('refund_summary', $invoice) && !is_array($invoice['refund_summary']))) { throw new \RuntimeException('refund_summary_scope_invalid'); }
+                || (array_key_exists('refund_summary', $invoice) && !is_array($invoice['refund_summary']))) {
+                throw new \RuntimeException('refund_summary_scope_invalid');
+            }
             $summary = $this->invoiceSummary($invoice);
             if (!array_key_exists('refund_summary', $invoice)) {
-                // An older invoice response cannot tell us the remaining
-                // overpayment. Honor completed refunds already verified here.
                 $paymentKey = 'prestashop:' . $orderId;
                 foreach ($this->store->forPayment($paymentKey) as $intent) {
                     $observation = $intent->observation();
@@ -143,7 +182,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         return array(
             'can_refund_full' => $paid,
             'can_refund_overpayment' => $overpaid,
-            // Gross is not a refundable balance: prior completed refunds are unknown here.
             'full_refund_amount' => null,
             'overpayment_refund_amount' => null,
             'refund_asset' => isset($payment['currency'], $payment['network'])
@@ -154,11 +192,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     public function preflight(RefundIntent $intent): ?string
     {
         try {
-            $this->requireCapability($intent->environment(), $intent->projectId());
+            $this->requireCapability($intent->environment(), $intent->projectId(), $this->shopIdForIntent($intent));
             $this->native->prepare($intent);
             $this->native->assertReady($intent->mode() === 'full');
             $snapshot = $this->native->snapshot($this->orderId($intent));
-            if ($snapshot !== $intent->toArray()['native_identity']) { return 'refund_native_payment_changed'; }
+            if ($snapshot !== $intent->toArray()['native_identity']) {
+                return 'refund_native_payment_changed';
+            }
             if ($snapshot['invoice_id'] !== $intent->invoiceId() || $snapshot['project_id'] !== $intent->projectId()
                 || $snapshot['environment'] !== $intent->environment() || !$snapshot['paid'] || $snapshot['refunded']) {
                 return 'refund_native_payment_not_full';
@@ -187,7 +227,9 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return $result;
         }
         $snapshot = $this->native->snapshot($this->orderId($intent));
-        if ($snapshot !== $intent->toArray()['native_identity']) { return $this->ambiguous($intent, 'refund_native_payment_changed'); }
+        if ($snapshot !== $intent->toArray()['native_identity']) {
+            return $this->ambiguous($intent, 'refund_native_payment_changed');
+        }
         return new NativeProjectionResult(NativeProjectionResult::ABSENT, $intent->mode());
     }
 
@@ -219,7 +261,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $intent = $this->store->getIntent($operationId);
         return $this->store->withPaymentLock($intent->paymentKey(), function () use ($intent, $operationId) {
-            $this->requireCapability($intent->environment(), $intent->projectId());
+            $this->requireCapability($intent->environment(), $intent->projectId(), $this->shopIdForIntent($intent));
             $this->native->prepare($intent);
             $action = $this->coordinator($intent)->reconcile($operationId);
             $current = $this->store->getIntent($operationId);
@@ -234,7 +276,9 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $id = $intent->operationId();
         $row = $this->store->projectionRow($id);
-        if ($row === null || $row['mail'] === null) { return; }
+        if ($row === null || $row['mail'] === null) {
+            return;
+        }
         $claim = $this->store->claimEffect($id, 'credit_slip', 0);
         if ($claim->kind() === EffectClaim::ALREADY_STARTED) {
             if (($this->store->getIntent($id)->toArray()['effects']['credit_slip:0'] ?? null) === 'started') {
@@ -244,7 +288,9 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
         $state = RefundStates::EFFECT_UNKNOWN;
         try {
-            if ($this->native->sendMail($this->store->decode($row['mail']))) { $state = RefundStates::EFFECT_DELIVERED; }
+            if ($this->native->sendMail($this->store->decode($row['mail']))) {
+                $state = RefundStates::EFFECT_DELIVERED;
+            }
         } catch (\Throwable $error) {
             $state = RefundStates::EFFECT_UNKNOWN;
         }
@@ -264,14 +310,17 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
         $intent = $this->store->findByExternalId($data['external_order_id']);
         $bound = $this->store->findByWithdrawalId($data['withdrawal_id']);
-        if ($intent === null) { $intent = $bound; }
+        if ($intent === null) {
+            $intent = $bound;
+        }
         if ($intent === null) {
             $mapping = $this->native->invoiceMapping($data['invoice_id']);
             if ($mapping['environment'] !== $environment
                 || (isset($data['project_id']) && $data['project_id'] !== $mapping['project_id'])) {
                 throw new \RuntimeException('refund_callback_scope_conflict');
             }
-            $this->requireCapability($environment, $mapping['project_id']);
+            $idShop = $this->shopIdForOrderId((int) $mapping['id_order']);
+            $this->requireCapability($environment, $mapping['project_id'], $idShop);
             $this->observeUnbound($data['withdrawal_id'], $data['invoice_id'], $mapping['project_id'], $environment);
             return;
         }
@@ -291,9 +340,11 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if ($mapping['project_id'] !== $projectId || $mapping['environment'] !== $environment) {
             throw new \RuntimeException('refund_unbound_scope_conflict');
         }
-        $paymentKey = 'prestashop:' . $mapping['id_order'];
-        $this->store->withPaymentLock($paymentKey, function () use ($id, $mapping, $paymentKey, $environment) {
-            $client = call_user_func($this->clientFactory, $environment);
+        $orderId = (int) $mapping['id_order'];
+        $idShop = $this->shopIdForOrderId($orderId);
+        $paymentKey = 'prestashop:' . $orderId;
+        $this->store->withPaymentLock($paymentKey, function () use ($id, $mapping, $paymentKey, $environment, $idShop) {
+            $client = call_user_func($this->clientFactory, $environment, $idShop);
             $refund = VerifiedRefund::fromApi($client->refunds()->get($id), $client->invoices()->get($mapping['paymos_invoice_id']), $this->store->now());
             if ($refund->withdrawalId() !== $id || $refund->invoiceId() !== $mapping['paymos_invoice_id']
                 || $refund->projectId() !== $mapping['project_id'] || $refund->environment() !== $environment) {
@@ -306,9 +357,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 if ($old !== null) {
                     $pin = VerifiedRefund::fromStorage($this->store->decode($old['payload']));
                     foreach (array('invoiceId', 'projectId', 'environment', 'mode', 'externalOrderId', 'principalDecimal', 'currency', 'network') as $method) {
-                        if ($pin->$method() !== $refund->$method()) { throw new \RuntimeException('refund_unbound_evidence_conflict'); }
+                        if ($pin->$method() !== $refund->$method()) {
+                            throw new \RuntimeException('refund_unbound_evidence_conflict');
+                        }
                     }
-                    if (!\Paymos\Plugin\RefundRecipientIdentity::same($pin, $refund)) { throw new \RuntimeException('refund_unbound_evidence_conflict'); }
+                    if (!\Paymos\Plugin\RefundRecipientIdentity::same($pin, $refund)) {
+                        throw new \RuntimeException('refund_unbound_evidence_conflict');
+                    }
                 }
                 $reason = $refund->mode() === 'full' ? 'refund_unbound_full_draft_missing' : 'refund_unbound_pending';
                 $markerKey = 'unbound:' . $id;
@@ -324,12 +379,20 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     $reason = null;
                 } elseif (in_array($refund->status(), array('failed', 'cancelled'), true) && $marker === null && $refund->mode() === 'overpayment') {
                     $reason = null;
-                } elseif ($marker !== null) { $reason = 'cash_rewound'; }
-                $values = array('withdrawal_id' => $id, 'payment_key' => $paymentKey,
-                    'payload' => $this->store->encode($refund->toArray()), 'review_reason' => $reason,
-                    'next_due' => $this->store->now()->getTimestamp() + ($reason === 'refund_unbound_pending' ? 60 : 86400));
+                } elseif ($marker !== null) {
+                    $reason = 'cash_rewound';
+                }
+                $values = array(
+                    'withdrawal_id' => $id,
+                    'payment_key' => $paymentKey,
+                    'payload' => $this->store->encode($refund->toArray()),
+                    'review_reason' => $reason,
+                    'next_due' => $this->store->now()->getTimestamp() + ($reason === 'refund_unbound_pending' ? 60 : 86400),
+                );
                 if ($old === null) {
-                    if (!$db->insert(Migrations::table('paymos_refund_unbound'), $values)) { throw new \RuntimeException('refund_unbound_write_failed'); }
+                    if (!$db->insert(Migrations::table('paymos_refund_unbound'), $values)) {
+                        throw new \RuntimeException('refund_unbound_write_failed');
+                    }
                 } else {
                     $this->store->execute('UPDATE ' . $this->store->table('unbound') . ' SET `payload` = ' . $this->store->quote($values['payload'])
                         . ', `review_reason` = ' . ($reason === null ? 'NULL' : $this->store->quote($reason)) . ', `next_due` = ' . $values['next_due'] . $where);
@@ -353,13 +416,16 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                         $this->store->schedule($intent->operationId());
                     }
                 });
-            } catch (\Throwable $error) { $this->native->log($error->getMessage()); }
+            } catch (\Throwable $error) {
+                $this->native->log($error->getMessage());
+            }
         }
         foreach ($this->store->database()->getRows('SELECT * FROM ' . $this->store->table('unbound')
             . ' WHERE `next_due` <= ' . $this->store->now()->getTimestamp() . ' ORDER BY `next_due`,`withdrawal_id` LIMIT 100') as $row) {
             $snapshot = VerifiedRefund::fromStorage($this->store->decode($row['payload']));
             try {
-                $this->requireCapability($snapshot->environment(), $snapshot->projectId());
+                $idShop = $this->shopIdForPaymentKey((string) $row['payment_key']);
+                $this->requireCapability($snapshot->environment(), $snapshot->projectId(), $idShop);
                 $this->observeUnbound($snapshot->withdrawalId(), $snapshot->invoiceId(), $snapshot->projectId(), $snapshot->environment());
             } catch (\Throwable $error) {
                 $this->native->log($error->getMessage());
@@ -371,7 +437,9 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                                 . $this->store->quote($row['withdrawal_id']));
                         });
                     });
-                } catch (\Throwable $deferError) { $this->native->log($deferError->getMessage()); }
+                } catch (\Throwable $deferError) {
+                    $this->native->log($deferError->getMessage());
+                }
             }
         }
         return $count;
@@ -379,7 +447,38 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     private function coordinator(RefundIntent $intent): RefundCoordinator
     {
-        return new RefundCoordinator(call_user_func($this->clientFactory, $intent->environment()), $this->store, $this);
+        $client = call_user_func($this->clientFactory, $intent->environment(), $this->shopIdForIntent($intent));
+
+        return new RefundCoordinator($client, $this->store, $this);
+    }
+
+    private function shopIdForIntent(RefundIntent $intent): ?int
+    {
+        $identity = $intent->toArray()['native_identity'] ?? null;
+        if (is_array($identity) && isset($identity['id_shop']) && (int) $identity['id_shop'] > 0) {
+            return (int) $identity['id_shop'];
+        }
+
+        return $this->shopIdForPaymentKey($intent->paymentKey());
+    }
+
+    private function shopIdForPaymentKey(string $paymentKey): ?int
+    {
+        if (!preg_match('/^prestashop:([1-9][0-9]*)$/D', $paymentKey, $matches)) {
+            return null;
+        }
+
+        return $this->shopIdForOrderId((int) $matches[1]);
+    }
+
+    private function shopIdForOrderId(int $orderId): ?int
+    {
+        if ($orderId <= 0 || !method_exists($this->native, 'orderShopId')) {
+            return null;
+        }
+        $idShop = (int) $this->native->orderShopId($orderId);
+
+        return $idShop > 0 ? $idShop : null;
     }
 
     private function orderId(RefundIntent $intent): int

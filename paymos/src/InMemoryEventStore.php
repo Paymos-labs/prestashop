@@ -1,10 +1,21 @@
 <?php
+/**
+ * In-memory webhook event deduplication store for reconcile and unit tests.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
 use Paymos\Webhook\CommitAwareEventStoreInterface;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /**
  * In-memory dedup store for the reconcile path (where dedup is irrelevant) and

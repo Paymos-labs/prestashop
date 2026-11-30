@@ -1,4 +1,11 @@
 <?php
+/**
+ * Checkout flow: PrestaShop order -> Paymos hosted checkout invoice.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
@@ -12,21 +19,30 @@ use Paymos\Plugin\InvoiceReplacement;
 use Paymos\Plugin\InvoiceReplacementBlockedException;
 use Paymos\Plugin\StatusMapper;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * Flow A — checkout → Paymos invoice. Called from the `validation` front
  * controller AFTER PrestaShop has already created the order (so there is a stable
  * id_order to key on). Builds the Merchant API payload, creates the invoice via
  * the SDK, stores a snapshot, and returns the hosted-checkout payment_url to
  * redirect to.
- *
- * external_order_id is deterministic and version-bumped: it is reused while the
- * stored amount/currency snapshot matches, and a fresh suffix is minted when the
- * order amount changed so a changed order never reuses an invoice for the wrong
- * amount. This is the client-side half of the server's external_order_id
- * idempotency.
  */
 final class GatewayCheckout
 {
+    /** ISO-4217 currencies with zero fractional digits. */
+    private const ZERO_DECIMAL_CURRENCIES = array(
+        'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW',
+        'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
+    );
+
+    /** ISO-4217 currencies with three fractional digits. */
+    private const THREE_DECIMAL_CURRENCIES = array(
+        'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND',
+    );
+
     /** @var InvoiceStoreInterface */
     private $store;
 
@@ -46,21 +62,23 @@ final class GatewayCheckout
     /**
      * Build the Paymos create-invoice payload. Carries ONLY the fields
      * CreateInvoiceRequest accepts — no webhook_url / success_url / cancel_url /
-     * metadata / lifetime (the webhook destination is per-project in the
-     * dashboard; TTL is server-side; the buyer return URL is the Paymos
-     * payment_url). client_id is the native PrestaShop customer id (a guest
-     * checkout still has a real customer id) — never an email; omitted only when
-     * there is no customer id at all.
+     * metadata / lifetime.
      *
      * @param array<int, mixed>|null $products
+     * @param int|null               $precision Currency decimal precision; derived from ISO code when omitted.
      * @return array<string, mixed>
      */
-    public function buildInvoicePayload($projectId, $amount, $currency, $externalOrderId, $clientId = '', ?array $products = null)
+    public function buildInvoicePayload($projectId, $amount, $currency, $externalOrderId, $clientId = '', ?array $products = null, $precision = null)
     {
+        $currencyUpper = strtoupper((string) $currency);
+        $resolvedPrecision = $precision !== null
+            ? max(0, (int) $precision)
+            : self::currencyPrecision($currencyUpper);
+
         $payload = array(
             'project_id' => (string) $projectId,
             'amount' => (string) $amount,
-            'currency' => strtoupper((string) $currency),
+            'currency' => $currencyUpper,
             'external_order_id' => (string) $externalOrderId,
         );
 
@@ -70,7 +88,7 @@ final class GatewayCheckout
         }
 
         if ($products !== null) {
-            $normalized = $this->normalizeProducts($products);
+            $normalized = $this->normalizeProducts($products, $resolvedPrecision);
             if ($normalized !== null) {
                 $payload['products'] = $normalized;
             }
@@ -80,10 +98,26 @@ final class GatewayCheckout
     }
 
     /**
+     * @param string $currency
+     */
+    public static function currencyPrecision($currency): int
+    {
+        $code = strtoupper(trim((string) $currency));
+        if (in_array($code, self::ZERO_DECIMAL_CURRENCIES, true)) {
+            return 0;
+        }
+        if (in_array($code, self::THREE_DECIMAL_CURRENCIES, true)) {
+            return 3;
+        }
+
+        return 2;
+    }
+
+    /**
      * @param array<int, mixed> $items
      * @return array<int, array<string, mixed>>|null
      */
-    private function normalizeProducts(array $items): ?array
+    private function normalizeProducts(array $items, int $precision = 2): ?array
     {
         if (count($items) === 0) {
             return null;
@@ -124,9 +158,7 @@ final class GatewayCheckout
                 'title' => is_string($title) ? $title : null,
                 'description' => isset($item['description']) && is_string($item['description']) ? $item['description'] : null,
                 'quantity' => $quantity,
-                'unit_amount' => is_string($rawUnitAmount)
-                    ? trim($rawUnitAmount)
-                    : PrestaShopAdapter::formatUnitAmount($rawUnitAmount, 2),
+                'unit_amount' => PrestaShopAdapter::formatUnitAmount($rawUnitAmount, $precision),
             );
         }
 
@@ -160,6 +192,9 @@ final class GatewayCheckout
 
         $amount = $this->amount($this->field($order, 'total'));
         $currency = strtoupper($this->field($order, 'currency'));
+        $precision = isset($order['currency_precision']) && is_numeric($order['currency_precision'])
+            ? max(0, (int) $order['currency_precision'])
+            : self::currencyPrecision($currency);
         $cartId = (int) $this->field($order, 'id_cart');
         $existing = $this->store->findByOrderId($orderId);
         if (is_array($existing) && InvoiceCreation::isPending($existing)) {
@@ -191,7 +226,8 @@ final class GatewayCheckout
             $currency,
             $externalOrderId,
             $this->clientId($order),
-            $orderProducts
+            $orderProducts,
+            $precision
         );
         $intent = InvoiceCreation::pending(array(
             'id_order' => (int) $orderId,
@@ -228,24 +264,6 @@ final class GatewayCheckout
     }
 
     /**
-     * Whether the Paymos invoice behind a matching snapshot is still the one to
-     * send the buyer to.
-     *
-     * A matching amount is not enough: the server answers a repeated
-     * external_order_id with the same invoice whatever became of it, and a buyer
-     * returning after it ended would land on an expired checkout. Its deadline is
-     * the server's, not a copy kept here: confirming a network moves expires_at to
-     * now + InvoiceOptions.PaymentTtl and sends no webhook. So: a row that already
-     * ended unpaid is renewed at once (that final status came from the server and
-     * never changes again); a paid one is kept (a second invoice would invite a
-     * second payment); anything else is read back from the server (one GET) and
-     * renewed only if the server says it ended unpaid or was never started before
-     * its deadline (InvoiceRenewal). An invoice the server holds open — network
-     * picked, funds confirming, part paid — is kept. When the server cannot be
-     * reached the existing link is kept — the checkout it leads to is down just the
-     * same. A 404 is not proof the invoice is gone (see closeBeforeReplacing), so
-     * it goes on to the replacement, which refuses it.
-     *
      * @param array<string, mixed> $row
      */
     private function keepsExistingInvoice(array $row, Config $config)
@@ -281,13 +299,6 @@ final class GatewayCheckout
     }
 
     /**
-     * The order's invoice is about to be replaced (the order changed, or the
-     * invoice can no longer be paid). Cancel it on the server first, or the
-     * buyer could pay both (BUG-166): the SDK cancels it, or confirms from the
-     * server that it ended unpaid. Anything else — paid, still payable, 404,
-     * no answer — keeps the old invoice, moves the order to the manual-review
-     * state with a note, and stops the checkout.
-     *
      * @param array<string, mixed> $row
      */
     private function closeBeforeReplacing($orderId, array $row, Config $config)
@@ -303,9 +314,6 @@ final class GatewayCheckout
         }
 
         if ($result->isClosed()) {
-            // Record the final status before the new row exists, so the old
-            // invoice's own webhook (invoice.cancelled after our cancel) finds
-            // a final row and is ignored as stale.
             if ($result->status() !== '' && $result->status() !== $recorded) {
                 $this->store->updateStatus((string) $row['paymos_invoice_id'], $result->status());
             }
@@ -336,8 +344,8 @@ final class GatewayCheckout
     private function amount($amount)
     {
         $normalized = \Paymos\Plugin\AmountGuard::normalizeDecimal((string) $amount);
-        if ($normalized === null) {
-            throw new \RuntimeException('PrestaShop order amount is not a decimal.');
+        if ($normalized === null || $normalized === '0' || $normalized[0] === '-') {
+            throw new \RuntimeException('PrestaShop order amount must be a positive decimal.');
         }
         return $normalized;
     }

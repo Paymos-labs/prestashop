@@ -27,8 +27,32 @@ class PaymosCallbackModuleFrontController extends ModuleFrontController
     /** Webhook is server-to-server: no CSRF token, no maintenance gate, no auth. */
     public $auth = false;
 
+    /** @var bool */
+    public $maintenance = false;
+
+    protected function displayMaintenancePage()
+    {
+        // Server-to-server webhook must bypass store maintenance mode.
+    }
+
+    protected function geolocationManagement($default_country)
+    {
+        // Server-to-server webhook must bypass country geolocation restrictions.
+        return false;
+    }
+
     public function initContent()
     {
+        if (!$this->module || !$this->module->active) {
+            $this->respond(503, 'Module is not active');
+            return;
+        }
+
+        if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? '')) !== 'POST') {
+            $this->respond(405, 'Method Not Allowed', array('Allow: POST'));
+            return;
+        }
+
         $rawBody = file_get_contents('php://input');
         $signature = $this->signatureHeader();
 
@@ -52,18 +76,25 @@ class PaymosCallbackModuleFrontController extends ModuleFrontController
 
     private function signatureHeader()
     {
-        // The server signs webhooks with the `X-Webhook-Signature` header, which
-        // PHP exposes as HTTP_X_WEBHOOK_SIGNATURE. No other header carries it.
-        if (isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) && $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] !== '') {
-            return (string) $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'];
-        }
+        $headers = function_exists('getallheaders') ? getallheaders() : null;
 
-        return '';
+        return \PaymosPrestaShop\CallbackProcessor::extractSignatureHeader(
+            $_SERVER,
+            is_array($headers) ? $headers : null
+        );
     }
 
-    private function respond($statusCode, $body)
+    /**
+     * @param int               $statusCode
+     * @param string            $body
+     * @param array<int,string> $headers
+     */
+    protected function respond($statusCode, $body, array $headers = array())
     {
         http_response_code((int) $statusCode);
+        foreach ($headers as $headerLine) {
+            header($headerLine);
+        }
         header('Content-Type: text/plain; charset=utf-8');
         echo $body;
         exit;

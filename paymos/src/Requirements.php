@@ -1,8 +1,19 @@
 <?php
+/**
+ * Runtime PHP requirement check for Paymos PrestaShop.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /**
  * The PHP floor the module refuses to install below (BUG-187).

@@ -13,6 +13,11 @@
     "php": ">=7.4",
     "paymos/php-sdk": "^1.12.0"
   },
+  "autoload": {
+    "psr-4": {
+      "PaymosPrestaShop\\": "paymos/src/"
+    }
+  },
   "config": {
     "vendor-dir": "paymos/vendor",
     "preferred-install": "dist",

@@ -1,14 +1,26 @@
 <?php
+/**
+ * Buyer status page decision helper.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * What the buyer's status page (controllers/front/pending.php) shows.
  *
  * Three cases, and the order state cannot tell all of them apart:
- *   - failed: the hand-off to Paymos failed and the order is in PS_OS_ERROR;
+ *   - failed: the hand-off to Paymos failed (PS_OS_ERROR or FAILED_PARAM from
+ *     validation.php when invoice creation failed before redirect);
  *   - review: validation.php refused to replace an invoice it could not prove
  *     closed (BUG-166) and says so with REVIEW_PARAM. The order is in
  *     PAYMOS_OS_MANUAL_REVIEW, but OrderMapper puts orders there too when a
@@ -16,14 +28,16 @@ namespace PaymosPrestaShop;
  *   - processing: everything else.
  *
  * The resume link re-offers the stored invoice to a buyer who closed the
- * Paymos checkout too soon. It is never offered on the review branch or for an
- * order under manual review: there the stored invoice may be paid already, or
- * be for an amount the order no longer has.
+ * Paymos checkout too soon. It is never offered on the review or failed branch
+ * or for an order under manual review.
  */
 final class PendingPage
 {
     /** Query parameter validation.php adds on a blocked replacement. */
     const REVIEW_PARAM = 'paymos_review';
+
+    /** Query parameter validation.php adds when invoice creation failed. */
+    const FAILED_PARAM = 'paymos_failed';
 
     const VIEW_FAILED = 'failed';
     const VIEW_REVIEW = 'review';
@@ -35,15 +49,16 @@ final class PendingPage
      * @param int                       $manualReviewStateId PAYMOS_OS_MANUAL_REVIEW.
      * @param bool                      $replacementBlocked  REVIEW_PARAM was set.
      * @param array<string, mixed>|null $invoice             The stored invoice row, if any.
+     * @param bool                      $checkoutFailed      FAILED_PARAM was set.
      * @return array{view: string, resume_url: string}
      */
-    public static function decide($currentStateId, $errorStateId, $manualReviewStateId, $replacementBlocked, $invoice)
+    public static function decide($currentStateId, $errorStateId, $manualReviewStateId, $replacementBlocked, $invoice, $checkoutFailed = false)
     {
         if ($replacementBlocked) {
             return array('view' => self::VIEW_REVIEW, 'resume_url' => '');
         }
 
-        if ((int) $currentStateId === (int) $errorStateId) {
+        if ($checkoutFailed || ((int) $errorStateId > 0 && (int) $currentStateId === (int) $errorStateId)) {
             return array('view' => self::VIEW_FAILED, 'resume_url' => '');
         }
 

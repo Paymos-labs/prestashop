@@ -1,18 +1,31 @@
 <?php
+/**
+ * PrestaShop database adapter for Paymos stores.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * DbInterface implementation over PrestaShop's \Db singleton.
  *
- * The only subtlety is insert(): the dedup EventStore relies on a duplicate-key
- * INSERT returning false (not throwing). \Db::insert() already returns false on
- * failure, but PrestaShop may be configured to throw on SQL errors
- * (PS_DEBUG_SQL). We therefore catch \PrestaShopDatabaseException and a duplicate
- * MySQL error number and translate them to a false return, so a dedup race-loser
- * is handled gracefully on every host.
+ * PrestaShop's \Db::insert() interpolates string values verbatim without
+ * escaping, and with $null_values = true also turns intentional empty strings
+ * ('') into SQL NULL (breaking NOT NULL columns). We therefore escape every
+ * string value explicitly via \Db::escape($value, true) and map explicit PHP
+ * null to PrestaShop's SQL NULL literal marker while passing $null_values=false.
+ *
+ * Duplicate-key inserts return false (not throw) so EventStore dedup handles
+ * concurrent redeliveries cleanly across PrestaShop 8 and 9.
  */
 final class PrestaShopDb implements DbInterface
 {
@@ -63,8 +76,10 @@ final class PrestaShopDb implements DbInterface
      */
     public function insert($table, array $row)
     {
+        $escaped = $this->prepareInsertRow($row);
+
         try {
-            return (bool) $this->db->insert($table, $row, false, true, \Db::INSERT, false);
+            return (bool) $this->db->insert($table, $escaped, false, true, \Db::INSERT, false);
         } catch (\PrestaShopException $e) {
             if ((int) $this->db->getNumberError() === self::ERR_DUP_ENTRY) {
                 return false;
@@ -76,6 +91,32 @@ final class PrestaShopDb implements DbInterface
 
     public function escape($value)
     {
-        return pSQL((string) $value);
+        if (is_object($this->db) && method_exists($this->db, 'escape')) {
+            return (string) $this->db->escape((string) $value, true);
+        }
+
+        return addslashes((string) $value);
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @return array<string, mixed>
+     */
+    private function prepareInsertRow(array $row)
+    {
+        $escaped = array();
+        foreach ($row as $column => $value) {
+            if ($value === null) {
+                $escaped[$column] = array('type' => 'sql', 'value' => 'NULL');
+            } elseif (is_bool($value)) {
+                $escaped[$column] = (int) $value;
+            } elseif (is_int($value) || is_float($value)) {
+                $escaped[$column] = $value;
+            } else {
+                $escaped[$column] = $this->escape((string) $value);
+            }
+        }
+
+        return $escaped;
     }
 }

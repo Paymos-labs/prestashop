@@ -1,8 +1,19 @@
 <?php
+/**
+ * Value object representing the HTTP outcome of a Paymos webhook callback.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 final class CallbackResult
 {

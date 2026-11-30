@@ -1,8 +1,19 @@
 <?php
+/**
+ * Contract for invoice snapshot persistence.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 interface InvoiceStoreInterface
 {

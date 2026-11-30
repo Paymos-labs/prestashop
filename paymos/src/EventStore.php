@@ -1,10 +1,21 @@
 <?php
+/**
+ * Database-backed webhook event deduplication store.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
 use Paymos\Webhook\CommitAwareEventStoreInterface;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /**
  * Race-proof webhook dedup backed by `paymos_webhook_event` (event_id PRIMARY

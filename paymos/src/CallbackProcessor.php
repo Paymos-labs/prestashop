@@ -1,39 +1,49 @@
 <?php
+/**
+ * Webhook callback processor for Paymos invoice and refund events.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
+use Paymos\Exception\RateLimitException;
+use Paymos\Exception\ServerException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
+use Paymos\Exception\UnavailableException;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\EventStoreInterface;
 use Paymos\Webhook\MultiEnvironmentWebhookVerifier;
 use Paymos\Webhook\WebhookEvent;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * Flow B — verified webhook → order update. Processing order:
- *   1. MultiEnvironmentWebhookVerifier::process — verify HMAC across both
- *      environment secrets, reject a multi-environment match, and dedup, in one
- *      call.
- *   2. Filter non-invoice events → commit + 200 "ignored".
- *   3. Assert payload environment (is_test ↔ matched environment).
- *   4. Resolve the order by stored external_order_id; assert its
- *      environment/project/invoice id match the event.
- *   5. Reverse-verify TERMINAL events (paid/paid_over/underpaid/expired/
- *      cancelled): pull the live invoice from the API and re-check. Mismatch →
- *      throw → 400 → order untouched → server retries.
+ *   1. MultiEnvironmentWebhookVerifier::process — verify HMAC across all
+ *      configured environment secrets, reject a multi-environment match, and
+ *      dedup in one call (without requiring the *other* UI mode to be configured).
+ *   2. Route withdrawal.* refund events or ignore other non-invoice events.
+ *   3. Assert payload environment (strict boolean is_test ↔ matched environment).
+ *   4. Resolve the order by stored external_order_id; assert non-empty matching
+ *      environment/project/external_order/invoice ids.
+ *   5. Reverse-verify TERMINAL and PAID_LATE events (passing environment and
+ *      invoice_id to InvoiceReverseVerifier::verify).
  *   6. OrderMapper mutates the order (action map + roll-back guard + AmountGuard).
  *   7. Transactional dedup: commit() only after the order mutation succeeds;
  *      release() on failure so the server retries.
- *
- * HTTP contract the server's retry logic depends on: duplicate → 200, signature
- * mismatch → 401, timestamp skew → 401, config error → 500, any other failure →
- * 400. There is no 202.
  */
 final class CallbackProcessor
 {
@@ -49,6 +59,7 @@ final class CallbackProcessor
     /** @var callable|null */
     private $clientFactory;
 
+    /** @var RefundAdapter|null */
     private $refundAdapter;
 
     public function __construct(
@@ -66,22 +77,50 @@ final class CallbackProcessor
     }
 
     /**
+     * Resolve the X-Webhook-Signature header from standard PHP SAPI variables,
+     * Apache/CGI REDIRECT_ variables, or getallheaders() (case-insensitive).
+     *
+     * @param array<string, mixed>      $server
+     * @param array<string, mixed>|null $headers
+     */
+    public static function extractSignatureHeader(array $server, ?array $headers = null): string
+    {
+        foreach (array('HTTP_X_WEBHOOK_SIGNATURE', 'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE') as $key) {
+            if (isset($server[$key]) && is_scalar($server[$key]) && trim((string) $server[$key]) !== '') {
+                return trim((string) $server[$key]);
+            }
+        }
+
+        if (is_array($headers)) {
+            foreach ($headers as $name => $value) {
+                if (strtolower((string) $name) === 'x-webhook-signature' && is_scalar($value) && trim((string) $value) !== '') {
+                    return trim((string) $value);
+                }
+            }
+        }
+
+        return '';
+    }
+
+    /**
      * @param array<string, string> $settings
      */
     public function handle($rawBody, $signatureHeader, array $settings, $now = null)
     {
         $reserved = false;
         try {
-            $config = Config::fromSettings($settings);
-            $verified = (new MultiEnvironmentWebhookVerifier($config->webhookSecrets(), $this->eventStore))
+            $secrets = Config::webhookSecretsFromSettings($settings);
+            $verified = (new MultiEnvironmentWebhookVerifier($secrets, $this->eventStore))
                 ->process($signatureHeader, $rawBody, $now);
             $reserved = true;
             $environment = $verified->environment();
             $event = $verified->event();
 
             $data = $event->toArray()['data'] ?? array();
-            if (strpos($event->type(), 'withdrawal.') === 0 && !empty($data['invoice_id'])) {
-                if ($this->refundAdapter === null) { throw new \RuntimeException('refund_adapter_missing'); }
+            if (strpos(strtolower($event->type()), 'withdrawal.') === 0 && !empty($data['invoice_id'])) {
+                if ($this->refundAdapter === null) {
+                    throw new \RuntimeException('refund_adapter_missing');
+                }
                 $this->refundAdapter->callback($data, $environment);
                 $this->commitEvent();
                 return new CallbackResult(200, 'OK');
@@ -103,11 +142,9 @@ final class CallbackProcessor
 
             return new CallbackResult(200, 'OK', true);
         } catch (EventInProgressException $e) {
-            if ($reserved) { $this->releaseEvent(); }
-            // Another delivery of this event holds the lock and has not finished.
-            // Not a duplicate: a 2xx would mark it delivered even if that delivery
-            // then fails. Release only this instance's event reservation; its
-            // owner token prevents it from dropping another delivery's lock.
+            if ($reserved) {
+                $this->releaseEvent();
+            }
             $this->prestashop->log('Paymos webhook is still being processed by another delivery.', array('in_progress' => true));
 
             return new CallbackResult(409, 'In progress');
@@ -116,15 +153,50 @@ final class CallbackProcessor
         } catch (TimestampSkewException $e) {
             return new CallbackResult(401, 'Bad timestamp');
         } catch (\InvalidArgumentException $e) {
-            $this->releaseEvent();
+            if ($reserved) {
+                $this->releaseEvent();
+            }
             $this->prestashop->log('Paymos PrestaShop configuration error.', array('error' => $e->getMessage()));
 
             return new CallbackResult(500, 'Configuration error');
-        } catch (\Throwable $e) {
-            $this->releaseEvent();
-            $this->prestashop->log('Paymos webhook processing failed.', array('error' => $e->getMessage()));
+        } catch (UnavailableException $e) {
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            $this->prestashop->log('Paymos webhook upstream unavailable.', array('error' => $e->getMessage()));
+
+            return new CallbackResult(503, 'Service unavailable');
+        } catch (RateLimitException $e) {
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            $this->prestashop->log('Paymos webhook upstream rate limited.', array('error' => $e->getMessage()));
+
+            return new CallbackResult(503, 'Service unavailable');
+        } catch (ServerException $e) {
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            $this->prestashop->log('Paymos webhook upstream server error.', array('error' => $e->getMessage()));
+
+            return new CallbackResult(503, 'Service unavailable');
+        } catch (ApiException $e) {
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            $this->prestashop->log('Paymos webhook API error.', array('error' => $e->getMessage(), 'status' => $e->statusCode()));
+            if ($e->statusCode() >= 500 || $e->statusCode() === 429 || $e->statusCode() === 0) {
+                return new CallbackResult(503, 'Service unavailable');
+            }
 
             return new CallbackResult(400, 'Processing failed');
+        } catch (\Throwable $e) {
+            if ($reserved) {
+                $this->releaseEvent();
+            }
+            $this->prestashop->log('Paymos webhook processing failed.', array('error' => $e->getMessage()));
+
+            return $this->resultForThrowable($e);
         }
     }
 
@@ -151,6 +223,44 @@ final class CallbackProcessor
         return $this->applyEventToOrder($event, (string) $row['environment'], $row, false);
     }
 
+    private function resultForThrowable(\Throwable $e): CallbackResult
+    {
+        $message = $e->getMessage();
+
+        if ($message === 'refund_payment_busy') {
+            return new CallbackResult(409, 'In progress');
+        }
+
+        if ($e instanceof \PDOException || (class_exists('\\PrestaShopDatabaseException') && $e instanceof \PrestaShopDatabaseException)) {
+            return new CallbackResult(500, 'Database error');
+        }
+
+        if (stripos($message, 'Paymos HTTP error:') === 0
+            || stripos($message, 'Unable to initialize cURL') === 0) {
+            return new CallbackResult(503, 'Service unavailable');
+        }
+
+        $transientPrefixes = array(
+            'refund_database_',
+            'refund_payment_lock_lost',
+            'Paymos PrestaShop order lock was lost',
+            'Paymos event commit',
+            'Paymos invoice snapshot insert failed',
+            'Paymos invoice snapshot update failed',
+            'Paymos invoice snapshot status update failed',
+            'PrestaShop order history could not be saved',
+            'PrestaShop order state was not persisted',
+            'PrestaShop order note could not be saved',
+        );
+        foreach ($transientPrefixes as $prefix) {
+            if (strpos($message, $prefix) === 0) {
+                return new CallbackResult(500, 'Internal error');
+            }
+        }
+
+        return new CallbackResult(400, 'Processing failed');
+    }
+
     /**
      * @param array<string, string> $settings
      */
@@ -170,7 +280,7 @@ final class CallbackProcessor
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<string, mixed>  $row
      * @param array<string, string> $settings
      */
     private function applyEventToOrder(WebhookEvent $event, $environment, array $row, $reverseVerify, array $settings = array())
@@ -196,17 +306,21 @@ final class CallbackProcessor
                 throw new \RuntimeException('Paymos event does not match the creation intent.');
             }
             $row = InvoiceCreation::recover($row, $this->invoiceStore, $this->client($environment, $settings), function (): void {
-                if (method_exists($this->prestashop, 'assertOrderLockOwned')) { $this->prestashop->assertOrderLockOwned(); }
+                if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
+                    $this->prestashop->assertOrderLockOwned();
+                }
             });
         }
         $this->assertRowMatchesEvent($row, $event, $environment);
 
         if ($reverseVerify && $this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment, $settings)))->verify($event, array(
+                'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
                 'amount' => (string) $row['amount'],
                 'currency' => (string) $row['currency'],
+                'environment' => (string) $environment,
             ));
 
             if (!$result->isVerified()) {
@@ -214,15 +328,9 @@ final class CallbackProcessor
             }
         }
 
-        // Nothing leaves a final status on the server (Invoice.IsTerminal), so an
-        // event that arrives after one is an out-of-order redelivery. The mapper's
-        // paid guard only protects paid orders; a failed or cancelled one was
-        // moved back by a stale underpaid_waiting or confirming. The recorded
-        // invoice status decides, and it stays final.
-
         // invoice-late-payment: money crossed the invoice's total AFTER it closed. The order keeps
         // its decision — one native order note plus a per-invoice marker in the row store, decided
-        // BEFORE the stale-after-final guard above (a late event arrives after a terminal status by
+        // BEFORE the stale-after-final guard below (a late event arrives after a terminal status by
         // definition). No state, stock or payment action; the marker makes duplicates silent.
         if (StatusMapper::invoiceAction($event->type(), $event->status()) === StatusMapper::ACTION_NOTE_PAID_LATE) {
             if (!empty($row['paid_late_noted'])) {
@@ -250,7 +358,6 @@ final class CallbackProcessor
             return false;
         }
 
-
         if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
             $this->prestashop->assertOrderLockOwned();
         }
@@ -265,27 +372,38 @@ final class CallbackProcessor
      */
     private function assertRowMatchesEvent(array $row, WebhookEvent $event, $environment)
     {
-        if ((string) $row['environment'] !== (string) $environment) {
+        $rowEnv = trim((string) ($row['environment'] ?? ''));
+        $rowProject = trim((string) ($row['project_id'] ?? ''));
+        $rowExternal = trim((string) ($row['external_order_id'] ?? ''));
+        $rowInvoice = trim((string) ($row['paymos_invoice_id'] ?? ''));
+
+        $evtProject = trim((string) $event->projectId());
+        $evtExternal = trim((string) $event->externalOrderId());
+        $evtInvoice = trim((string) $event->invoiceId());
+
+        if ($rowEnv === '' || $rowEnv !== (string) $environment) {
             throw new \RuntimeException('Paymos event environment does not match PrestaShop invoice snapshot.');
         }
-        if ((string) $row['project_id'] !== '' && $event->projectId() !== '' && (string) $row['project_id'] !== $event->projectId()) {
+        if ($rowProject === '' || $evtProject === '' || $rowProject !== $evtProject) {
             throw new \RuntimeException('Paymos event project does not match PrestaShop invoice snapshot.');
         }
-        if ((string) $row['external_order_id'] !== '' && $event->externalOrderId() !== '' && (string) $row['external_order_id'] !== $event->externalOrderId()) {
+        if ($rowExternal === '' || $evtExternal === '' || $rowExternal !== $evtExternal) {
             throw new \RuntimeException('Paymos event external order does not match PrestaShop invoice snapshot.');
         }
-        if ((string) $row['paymos_invoice_id'] !== '' && $event->invoiceId() !== '' && (string) $row['paymos_invoice_id'] !== $event->invoiceId()) {
+        if ($rowInvoice === '' || $evtInvoice === '' || $rowInvoice !== $evtInvoice) {
             throw new \RuntimeException('Paymos event invoice id does not match PrestaShop invoice snapshot.');
         }
     }
 
     private function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
+        if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
+            throw new \RuntimeException('Paymos webhook payload is missing a boolean is_test flag.');
         }
 
+        $isTest = $data['is_test'];
         if ($environment === 'sandbox' && $isTest !== true) {
             throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
         }
@@ -302,6 +420,7 @@ final class CallbackProcessor
             StatusMapper::ACTION_PAYMENT_COMPLETE,
             StatusMapper::ACTION_FAIL_ORDER,
             StatusMapper::ACTION_CANCEL_ORDER,
+            StatusMapper::ACTION_NOTE_PAID_LATE,
         ), true);
     }
 
@@ -314,7 +433,7 @@ final class CallbackProcessor
             return call_user_func($this->clientFactory, $environment);
         }
 
-        return new Client(Config::fromSettings($settings)->clientConfigForEnvironment($environment));
+        return new Client(Config::fromSettingsForEnvironment($settings, $environment)->clientConfigForEnvironment($environment));
     }
 
     private function eventTypeForStatus($status)
@@ -332,15 +451,12 @@ final class CallbackProcessor
                 return ((string) $status === 'expired') ? 'invoice.expired' : 'invoice.cancelled';
         }
 
-        // Unknown status: leave the synthetic event type empty. StatusMapper's
-        // status fallback still classifies it correctly, and an unmapped status
-        // resolves to ACTION_IGNORE — never a fabricated, non-existent event type.
         return '';
     }
 
     /**
      * @param array<string, mixed> $payload
-     * @param array<int, string> $path
+     * @param array<int, string>   $path
      */
     private function field(array $payload, array $path)
     {

@@ -66,6 +66,7 @@ require __DIR__ . '/RequirementsTest.php';
 require __DIR__ . '/DescriptionCatalogTest.php';
 require __DIR__ . '/RefundAdapterTest.php';
 require __DIR__ . '/R31RegressionTest.php';
+require __DIR__ . '/AuditRegressionTest.php';
 
 $count = 0;
 

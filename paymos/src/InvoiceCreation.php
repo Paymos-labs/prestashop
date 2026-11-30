@@ -1,10 +1,21 @@
 <?php
+/**
+ * Durable invoice creation intent helper for crash-safe checkout recovery.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
 use Paymos\Plugin\StatusMapper;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /** A durable creation intent uses the existing snapshot row, before any HTTP.
  * While status=creating, payment_url contains the immutable request JSON, never

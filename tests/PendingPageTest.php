@@ -147,7 +147,7 @@ function test_prestashop_review_strings_are_in_every_catalogue()
         'de' => 'Diese Bestellung muss geprüft werden',
         'es' => 'Hay que revisar este pedido',
         'tr' => 'Bu siparişin incelenmesi gerekiyor',
-        'zh-CN' => '这笔订单需要审核',
+        'zh' => '这笔订单需要审核',
     );
 
     foreach ($headings as $file => $heading) {

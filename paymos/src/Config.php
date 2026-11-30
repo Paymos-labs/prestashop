@@ -1,10 +1,21 @@
 <?php
+/**
+ * Paymos PrestaShop configuration resolver.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
 use Paymos\ClientConfig;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /** Resolves the encrypted credentials stored by the Paymos Connect flow. */
 final class Config
@@ -44,6 +55,41 @@ final class Config
         }
 
         return $config;
+    }
+
+    /**
+     * Validate only the requested environment so cross-mode callbacks,
+     * reconciliation, and refunds do not fail when the other UI mode is not
+     * configured.
+     *
+     * @param array<string, string> $settings
+     * @param string                $environment
+     */
+    public static function fromSettingsForEnvironment(array $settings, $environment)
+    {
+        $config = new self($settings);
+        $normalized = $config->normalizeEnvironment($environment);
+        $config->assertEnvironmentConfigured($normalized);
+
+        return $config;
+    }
+
+    /**
+     * Extract all configured webhook secrets across sandbox and live without
+     * requiring the currently selected UI mode to be configured.
+     *
+     * @param array<string, string> $settings
+     * @return array<string, string>
+     */
+    public static function webhookSecretsFromSettings(array $settings)
+    {
+        $config = new self($settings);
+        $secrets = $config->webhookSecrets();
+        if (count($secrets) === 0) {
+            throw new \InvalidArgumentException('At least one Paymos webhook secret is required.');
+        }
+
+        return $secrets;
     }
 
     public function clientConfig()
@@ -220,5 +266,4 @@ final class Config
             ? $environments[$environment]
             : array();
     }
-
 }

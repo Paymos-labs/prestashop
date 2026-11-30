@@ -665,11 +665,11 @@ function test_prestashop_refund_guard_checks_authenticated_employee_csrf_permiss
     };
     $module->context = (object) array('employee' => $employee, 'shop' => (object) array('id' => 1));
     $_SERVER['REQUEST_METHOD'] = 'POST';
-    Tools::$values = array('paymos_refund_csrf' => 'admin-csrf-AdminModules');
+    Tools::$values = array('paymos_refund_csrf' => 'admin-csrf-AdminPaymosRefund');
     Profile::$access = array('edit' => '1');
     $module->assertRefundPermission(42);
     foreach (array('csrf', 'permission', 'shop', 'login', 'method') as $case) {
-        Tools::$values['paymos_refund_csrf'] = $case === 'csrf' ? 'foreign' : 'admin-csrf-AdminModules';
+        Tools::$values['paymos_refund_csrf'] = $case === 'csrf' ? 'foreign' : 'admin-csrf-AdminPaymosRefund';
         Profile::$access['edit'] = $case === 'permission' ? '0' : '1';
         Order::$shopId = $case === 'shop' ? 2 : 1;
         $employee->logged = $case !== 'login';
@@ -744,7 +744,8 @@ function test_prestashop_refund_database_disables_native_query_cache_and_fails_c
         public function executeS($sql, $array, $cache) { $this->cache = $cache; return array(array('value' => '1')); }
         public function execute($sql) { return false; }
         public function insert($table, $row, $nulls, $cache, $type, $prefix) {
-            assertTrueValue($nulls, 'Nullable unique binding is stored as SQL NULL.');
+            assertFalseValue($nulls, 'null_values flag is false so intentional empty strings stay empty on NOT NULL columns.');
+            assertSameValue(array('type' => 'sql', 'value' => 'NULL'), $row['withdrawal_id'], 'Explicit PHP null is mapped to SQL NULL literal.');
             assertFalseValue($cache, 'Native write does not reuse cached query results.');
             assertFalseValue($prefix, 'Fully prefixed table is not prefixed twice.');
             return true;

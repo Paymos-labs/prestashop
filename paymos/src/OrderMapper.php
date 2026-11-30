@@ -1,4 +1,11 @@
 <?php
+/**
+ * Maps verified Paymos invoice events to PrestaShop order state transitions.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
@@ -7,6 +14,10 @@ namespace PaymosPrestaShop;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\WebhookEvent;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /**
  * Translates a verified Paymos invoice event into a PrestaShop order-state
@@ -19,8 +30,8 @@ use Paymos\Webhook\WebhookEvent;
  *      is already paid must never downgrade it. Out-of-order webhook delivery is
  *      expected.
  *   3. On PAYMENT_COMPLETE, AmountGuard triangulates the invoice snapshot, the
- *      current order total, and the event order amount. A mismatch is held for
- *      manual review (NOT marked paid).
+ *      current order total, and the event order amount. A mismatch (or missing
+ *      current order amount/currency) is held for manual review (NOT marked paid).
  */
 final class OrderMapper
 {
@@ -59,18 +70,18 @@ final class OrderMapper
             return false;
         }
 
-        // The paid transition is applied once. An order that has already been
-        // paid (a previous pass committed PS_OS_PAYMENT, then failed before the
-        // snapshot was written) may since have moved on to Shipped/Delivered;
-        // setting PS_OS_PAYMENT again would pull it back (A47-02). The caller
-        // still records the final snapshot status.
+        // The paid transition is applied once so recovery never pulls a Shipped
+        // or Delivered order back to PS_OS_PAYMENT (A47-02).
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && $this->prestashop->orderHasBeenPaid($orderId)) {
             return false;
         }
 
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
-            $currentAmount = $this->formatAmount($this->scalar($order, 'total', $row['amount']));
-            $currentCurrency = strtoupper($this->scalar($order, 'currency', $row['currency']));
+            // Never fall back to $row['amount'] / $row['currency']: a missing
+            // current order total or currency must fail safe to manual review.
+            $rawCurrentTotal = $this->scalar($order, 'total', '');
+            $currentAmount = $rawCurrentTotal !== '' ? $this->formatAmount($rawCurrentTotal) : '';
+            $currentCurrency = strtoupper($this->scalar($order, 'currency', ''));
 
             if (!AmountGuard::isSafeToComplete(
                 $row['amount'],
@@ -85,7 +96,7 @@ final class OrderMapper
                     AmountGuard::mismatchSummary(
                         $row['amount'],
                         $row['currency'],
-                        $currentAmount,
+                        $currentAmount === null ? '' : (string) $currentAmount,
                         $currentCurrency,
                         $event->orderAmount(),
                         $event->orderCurrency()
@@ -100,10 +111,6 @@ final class OrderMapper
         $stateId = $this->stateIdForAction($action);
         $this->prestashop->setOrderState($orderId, $stateId);
 
-        // Record the on-chain transaction reference on the paid order so the
-        // merchant has the tx hash + explorer link in the order's notes (the
-        // siblings surface the same). Sandbox/simulated payments carry no
-        // transfers, so this is a no-op there.
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
             $transfer = $this->selectedTransfer($event);
             if ($transfer['tx_hash'] !== '') {

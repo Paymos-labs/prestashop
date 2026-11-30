@@ -1,4 +1,15 @@
 <?php
+/**
+ * Turkish translations for Paymos PrestaShop module.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 global $_MODULE;
 $_MODULE = array();

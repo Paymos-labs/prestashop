@@ -2,10 +2,10 @@
 /**
  * Paymos reconcile cron — safety net for missed webhooks.
  *
- * Selects orders still awaiting Paymos payment, pulls each invoice from the API,
- * and funnels the result through the same OrderMapper used by the webhook path
- * (reverse-verify + AmountGuard + roll-back guard all still apply). Throttled to
- * 50 invoices per 24h window.
+ * Selects orders still awaiting Paymos payment, pulls each invoice from the API
+ * using that order's shop-scoped credentials, and funnels the result through
+ * the same OrderMapper used by the webhook path. Throttled to 50 invoices per
+ * 24h window.
  *
  * Run from the PrestaShop root via cron (CLI), e.g.:
  *   php modules/paymos/cron/reconcile.php
@@ -14,10 +14,6 @@
  * denies direct access to .php files under modules/, so this file 403s over the
  * web on PS 9. The admin panel shows the PS-9-safe URL:
  *   index.php?fc=module&module=paymos&controller=reconcile&token=...
- *
- * This CLI entry's HTTP fallback still requires a `token` equal to
- * Tools::hash('paymos/reconcile') for stores on PS < 9 where direct .php
- * access is allowed. CLI runs need no token.
  *
  * @author    Paymos
  * @copyright Paymos
@@ -47,16 +43,21 @@ if (PHP_SAPI !== 'cli') {
 }
 
 try {
+    \PaymosPrestaShop\Migrations::install(new \PaymosPrestaShop\PrestaShopDb());
+
     $count = (new \PaymosPrestaShop\Reconciler(
         new \PaymosPrestaShop\InvoiceStore(new \PaymosPrestaShop\PrestaShopDb()),
         new \PaymosPrestaShop\PrestaShopAdapter(),
         null,
-        \PaymosPrestaShop\RefundAdapter::forModule($module)
+        \PaymosPrestaShop\RefundAdapter::forModule($module),
+        static function ($idShop) use ($module) {
+            return $module->paymosSettings((int) $idShop);
+        }
     ))->run($module->paymosSettings());
 
     echo 'Paymos reconcile complete. Orders updated: ' . (int) $count . "\n";
 } catch (\Throwable $e) {
     PrestaShopLogger::addLog('[Paymos] Reconcile cron failed: ' . $e->getMessage(), 3, null, 'PaymosPrestaShop');
     http_response_code(500);
-    echo 'Paymos reconcile failed: ' . $e->getMessage() . "\n";
+    echo "Paymos reconcile failed.\n";
 }

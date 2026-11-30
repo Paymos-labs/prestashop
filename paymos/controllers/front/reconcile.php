@@ -2,18 +2,10 @@
 /**
  * Paymos reconcile controller — safety net for missed webhooks (HTTP entry).
  *
- * Selects orders still awaiting Paymos payment, pulls each invoice from the API,
- * and funnels the result through the same OrderMapper used by the webhook path
- * (reverse-verify + AmountGuard + roll-back guard all still apply). Throttled to
- * 50 invoices per 24h window.
- *
- * This is a ModuleFrontController, NOT a directly-callable script under modules/:
- * PrestaShop 9.0 denies direct access to .php files in the modules directory
- * (modules/.htaccess), so the cron must be reachable as a front-controller URL.
- * Trigger it from cron over HTTP with the secure token:
- *   https://shop.example.com/index.php?fc=module&module=paymos&controller=reconcile&token=...
- * The `token` query parameter must equal Tools::hash('paymos/reconcile') (the
- * secure token shown in the module's admin panel) so it is not publicly triggerable.
+ * Selects orders still awaiting Paymos payment, pulls each invoice from the API
+ * using that order's shop-scoped credentials, and funnels the result through
+ * the same OrderMapper used by the webhook path. Throttled to 50 invoices per
+ * 24h window.
  *
  * @author    Paymos
  * @copyright Paymos
@@ -32,10 +24,25 @@ class PaymosReconcileModuleFrontController extends ModuleFrontController
     /** Server-to-server cron call: no customer auth, no maintenance gate. */
     public $auth = false;
 
+    /** @var bool */
+    public $maintenance = false;
+
+    protected function displayMaintenancePage()
+    {
+        // Server-to-server reconcile cron must bypass store maintenance mode.
+    }
+
+    protected function geolocationManagement($default_country)
+    {
+        // Server-to-server reconcile cron must bypass country geolocation restrictions.
+        return false;
+    }
+
     public function initContent()
     {
-        if (!$this->module->active) {
+        if (!$this->module || !$this->module->active) {
             $this->respond(404, 'Paymos module is not active.');
+            return;
         }
 
         // Token gate: the HTTP entry must carry the module's secure token so it is
@@ -45,26 +52,31 @@ class PaymosReconcileModuleFrontController extends ModuleFrontController
         $expected = Tools::hash('paymos/reconcile');
         if (!hash_equals($expected, (string) Tools::getValue('token'))) {
             $this->respond(403, 'Forbidden');
+            return;
         }
 
         try {
             \PaymosPrestaShop\Migrations::install(new \PaymosPrestaShop\PrestaShopDb());
 
+            $module = $this->module;
             $count = (new \PaymosPrestaShop\Reconciler(
                 new \PaymosPrestaShop\InvoiceStore(new \PaymosPrestaShop\PrestaShopDb()),
                 new \PaymosPrestaShop\PrestaShopAdapter(),
                 null,
-                \PaymosPrestaShop\RefundAdapter::forModule($this->module)
-            ))->run($this->module->paymosSettings());
+                \PaymosPrestaShop\RefundAdapter::forModule($module),
+                static function ($idShop) use ($module) {
+                    return $module->paymosSettings((int) $idShop);
+                }
+            ))->run($module->paymosSettings());
 
             $this->respond(200, 'Paymos reconcile complete. Orders updated: ' . (int) $count . "\n");
         } catch (\Throwable $e) {
             PrestaShopLogger::addLog('[Paymos] Reconcile failed: ' . $e->getMessage(), 3, null, 'PaymosPrestaShop');
-            $this->respond(500, 'Paymos reconcile failed: ' . $e->getMessage() . "\n");
+            $this->respond(500, "Paymos reconcile failed.\n");
         }
     }
 
-    private function respond($statusCode, $body)
+    protected function respond($statusCode, $body)
     {
         http_response_code((int) $statusCode);
         header('Content-Type: text/plain; charset=utf-8');

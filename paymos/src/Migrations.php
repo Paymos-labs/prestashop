@@ -1,17 +1,24 @@
 <?php
+/**
+ * Database schema installer and uninstaller for Paymos PrestaShop tables.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
- * Owns the two module tables. `event_id` is the PRIMARY KEY of the dedup table —
+ * Owns the module tables. `event_id` is the PRIMARY KEY of the dedup table —
  * a unique-key insert is the only race-proof dedup primitive, exactly as the
  * Paymos plugin canon mandates.
- *
- * The constructor takes a DB handle exposing execute()/getRows()/insert helpers
- * (the PrestaShopAdapter wraps PrestaShop's \Db) so the tables can be created on
- * install and lazily ensured on the checkout/callback paths.
  */
 final class Migrations
 {
@@ -58,13 +65,6 @@ final class Migrations
             KEY `expires_at` (`expires_at`)
         ) ENGINE=' . self::engine() . ' DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');
 
-        // Tables created before the owner-token reservation fix (A10-02) lack
-        // the `owner_token` column. Old rows keep '' and never match a live
-        // owner token, so they simply expire via their reservation TTL (<=300s)
-        // — no data migration is needed, and the takeover window closes itself.
-        // Core getValue()/getRow() append LIMIT 1 on older PrestaShop releases;
-        // SHOW COLUMNS does not accept that clause. executeS, exposed by getRows,
-        // reads metadata without rewriting the SQL.
         if (count($db->getRows('SHOW COLUMNS FROM `' . $eventTable . '` LIKE \'owner_token\'')) === 0) {
             try {
                 $db->execute('ALTER TABLE `' . $eventTable . '` ADD COLUMN `owner_token` CHAR(32) NOT NULL DEFAULT \'\'');
@@ -74,14 +74,10 @@ final class Migrations
             }
         }
 
-        // Tables created before invoice-late-payment lack the paid-late marker column; SHOW COLUMNS works
-        // on MySQL and MariaDB alike, so the ALTER runs once per shop.
         if (count($db->getRows('SHOW COLUMNS FROM `' . $invoiceTable . '` LIKE \'paid_late_noted\'')) === 0) {
             $db->execute('ALTER TABLE `' . $invoiceTable . '` ADD COLUMN `paid_late_noted` VARCHAR(128) NULL');
         }
 
-        // Tables created before BUG-1434 defined `payment_url` as TEXT (65 KB),
-        // which overflows on large multi-item UTF-8 pending creation intents.
         $paymentUrlColumns = $db->getRows('SHOW COLUMNS FROM `' . $invoiceTable . '` LIKE \'payment_url\'');
         if (count($paymentUrlColumns) > 0 && is_array($paymentUrlColumns[0])) {
             $rawType = isset($paymentUrlColumns[0]['Type'])
@@ -111,6 +107,9 @@ final class Migrations
         }
         if (!$hasRefundHistory) {
             $db->execute('DROP TABLE IF EXISTS `' . self::table(self::INVOICES_TABLE) . '`');
+            foreach (array('installation', 'intent', 'projection', 'unbound') as $name) {
+                $db->execute('DROP TABLE IF EXISTS `' . self::table('paymos_refund_' . $name) . '`');
+            }
         }
 
         return true;

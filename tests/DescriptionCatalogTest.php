@@ -8,7 +8,7 @@ function test_module_description_resolves_in_every_translation_catalog()
     $source = file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'paymos.php');
     assertContainsValue("\$this->description = \$this->l('" . $description . "');", $source, 'Description fixture matches the actual source.');
     $key = '<{paymos}prestashop>paymos_' . md5($description);
-    foreach (array('en', 'ru', 'de', 'es', 'tr', 'zh-CN') as $locale) {
+    foreach (array('en', 'ru', 'de', 'es', 'tr', 'zh') as $locale) {
         $_MODULE = array();
         require PAYMOS_PRESTASHOP_MODULE_DIR . 'translations/' . $locale . '.php';
         assertTrueValue(isset($_MODULE[$key]) && trim($_MODULE[$key]) !== '', 'Description resolves in ' . $locale . '.');

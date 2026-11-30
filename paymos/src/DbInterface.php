@@ -1,8 +1,19 @@
 <?php
+/**
+ * Database abstraction for Paymos PrestaShop stores.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
 namespace PaymosPrestaShop;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 /**
  * Narrow database contract the stores depend on. The PrestaShopDb adapter wraps

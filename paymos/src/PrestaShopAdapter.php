@@ -1,4 +1,11 @@
 <?php
+/**
+ * PrestaShop runtime adapter for Paymos order mutations, locking, and logging.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
@@ -6,48 +13,28 @@ namespace PaymosPrestaShop;
 
 use Paymos\Plugin\InvoicePresentation;
 
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * PrestaShopAdapterInterface implementation over real PrestaShop objects
  * (\Order, \OrderHistory, \Configuration, \PrestaShopLogger). Runtime-only — the
  * unit tests inject a fake adapter instead.
  *
  * Order-state ids for the Paymos-specific states (pending / confirming /
- * manual_review) are persisted in PrestaShop Configuration at module install
- * under PAYMOS_OS_* keys. paid/failed/cancelled map to PrestaShop core states
- * (PS_OS_PAYMENT / PS_OS_ERROR / PS_OS_CANCELED) so they stay consistent with the
- * rest of the shop.
+ * manual_review) are persisted globally in PrestaShop Configuration at module
+ * install under PAYMOS_OS_* keys. paid/failed/cancelled map to PrestaShop core
+ * states (PS_OS_PAYMENT / PS_OS_ERROR / PS_OS_CANCELED) so they stay consistent
+ * with the rest of the shop.
  */
 final class PrestaShopAdapter implements PrestaShopAdapterInterface
 {
+    /** @var string */
     private $orderLock = '';
 
-    public function withOrderLock($orderId, callable $operation)
-    {
-        $db = \Db::getInstance();
-        $name = 'paymos_ps_' . substr(hash('sha256', _DB_PREFIX_ . ':' . (int) $orderId), 0, 48);
-        if ($this->orderLock !== '') {
-            throw new \RuntimeException('Nested Paymos order lock is not supported.');
-        }
-        if ((string) $db->getValue("SELECT GET_LOCK('" . pSQL($name) . "', 0)", false) !== '1') {
-            throw new \Paymos\Exception\EventInProgressException('Paymos PrestaShop order is busy.');
-        }
-        $this->orderLock = $name;
-        try {
-            return $operation();
-        } finally {
-            $this->orderLock = '';
-            $db->getValue("SELECT RELEASE_LOCK('" . pSQL($name) . "')", false);
-        }
-    }
-
-    public function assertOrderLockOwned()
-    {
-        if ($this->orderLock !== '' && (string) \Db::getInstance()->getValue(
-            "SELECT IS_USED_LOCK('" . pSQL($this->orderLock) . "') = CONNECTION_ID()", false
-        ) !== '1') {
-            throw new \RuntimeException('Paymos PrestaShop order lock was lost.');
-        }
-    }
+    /** @var object|null */
+    private $db;
 
     /** Logical action key → PrestaShop Configuration key holding the state id. */
     private const STATE_KEYS = array(
@@ -58,6 +45,94 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         'failed' => 'PS_OS_ERROR',
         'cancelled' => 'PS_OS_CANCELED',
     );
+
+    /** Paymos-owned state keys stored globally across multi-shop installations. */
+    private const GLOBAL_STATE_KEYS = array(
+        'PAYMOS_OS_PENDING',
+        'PAYMOS_OS_CONFIRMING',
+        'PAYMOS_OS_MANUAL_REVIEW',
+    );
+
+    /**
+     * @param object|null $db Optional \Db override for tests.
+     */
+    public function __construct($db = null)
+    {
+        $this->db = $db;
+    }
+
+    public function withOrderLock($orderId, callable $operation)
+    {
+        $db = $this->db();
+        $prefix = defined('_DB_PREFIX_') ? (string) _DB_PREFIX_ : '';
+        $name = 'paymos_ps_' . substr(hash('sha256', $prefix . ':' . (int) $orderId), 0, 48);
+        if ($this->orderLock !== '') {
+            throw new \RuntimeException('Nested Paymos order lock is not supported.');
+        }
+        $escapedName = $this->escapeLockName($db, $name);
+        if ((string) $db->getValue("SELECT GET_LOCK('" . $escapedName . "', 0)", false) !== '1') {
+            throw new \Paymos\Exception\EventInProgressException('Paymos PrestaShop order is busy.');
+        }
+        $this->orderLock = $name;
+        try {
+            return $operation();
+        } finally {
+            $this->orderLock = '';
+            $db->getValue("SELECT RELEASE_LOCK('" . $escapedName . "')", false);
+        }
+    }
+
+    /**
+     * Acquire a per-cart advisory MySQL lock around orderExists() + validateOrder()
+     * so concurrent checkout clicks cannot create duplicate orders for one cart.
+     *
+     * @param int      $cartId
+     * @param callable $operation
+     * @param int      $timeoutSeconds
+     * @return mixed
+     */
+    public function withCartLock($cartId, callable $operation, $timeoutSeconds = 5)
+    {
+        $db = $this->db();
+        $name = self::cartLockName((int) $cartId);
+        $escapedName = $this->escapeLockName($db, $name);
+        $timeout = max(0, (int) $timeoutSeconds);
+        if ((string) $db->getValue("SELECT GET_LOCK('" . $escapedName . "', " . $timeout . ')', false) !== '1') {
+            throw new \Paymos\Exception\EventInProgressException('Paymos PrestaShop cart is busy.');
+        }
+        try {
+            return $operation();
+        } finally {
+            $db->getValue("SELECT RELEASE_LOCK('" . $escapedName . "')", false);
+        }
+    }
+
+    /**
+     * Deterministic MySQL GET_LOCK name (<= 64 chars) namespaced by DB prefix.
+     *
+     * @param int $cartId
+     * @return string
+     */
+    public static function cartLockName($cartId)
+    {
+        $prefix = defined('_DB_PREFIX_') ? (string) _DB_PREFIX_ : '';
+
+        return 'paymos_cart_' . substr(hash('sha256', $prefix . ':' . (int) $cartId), 0, 48);
+    }
+
+    public function assertOrderLockOwned()
+    {
+        if ($this->orderLock !== '') {
+            $db = $this->db();
+            $escapedName = $this->escapeLockName($db, $this->orderLock);
+            if ((string) $db->getValue(
+                "SELECT IS_USED_LOCK('" . $escapedName . "') = CONNECTION_ID()",
+                false
+            ) !== '1') {
+                throw new \RuntimeException('Paymos PrestaShop order lock was lost.');
+            }
+        }
+    }
 
     public function getOrder($orderId)
     {
@@ -72,14 +147,21 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
             ? max(0, (int) $currency->precision)
             : 2;
 
+        $rawTotal = isset($order->total_paid) ? $order->total_paid : '';
+        $normalizedTotal = is_numeric($rawTotal)
+            ? self::roundAmount($rawTotal, $precision)
+            : trim((string) $rawTotal);
+
         $result = array(
             'id_order' => (int) $order->id,
-            'id_cart' => (int) $order->id_cart,
-            'id_customer' => (int) $order->id_customer,
-            'total' => (string) $order->total_paid,
+            'id_cart' => isset($order->id_cart) ? (int) $order->id_cart : 0,
+            'id_customer' => isset($order->id_customer) ? (int) $order->id_customer : 0,
+            'id_shop' => isset($order->id_shop) ? (int) $order->id_shop : 0,
+            'total' => $normalizedTotal,
             'currency' => $currencyIso,
-            'current_state' => (int) $order->current_state,
-            'reference' => (string) $order->reference,
+            'currency_precision' => $precision,
+            'current_state' => isset($order->current_state) ? (int) $order->current_state : 0,
+            'reference' => isset($order->reference) ? (string) $order->reference : '',
         );
 
         if (method_exists($order, 'getProducts')) {
@@ -109,7 +191,7 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
             return array_fill(0, count($rows), array(
                 'title' => 'Item',
                 'quantity' => 1,
-                'unit_amount' => '1.00',
+                'unit_amount' => $precision > 0 ? ('1.' . str_repeat('0', $precision)) : '1',
             ));
         }
 
@@ -142,7 +224,7 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
                 if (!$taxIncluded && is_numeric($rawUnit)) {
                     // order_detail keeps the tax-excluded unit price with six
                     // decimals; the shop shows it rounded to the currency.
-                    $rawUnit = number_format(round((float) $rawUnit, $precision), $precision, '.', '');
+                    $rawUnit = self::roundAmount($rawUnit, $precision);
                 }
             } elseif (array_key_exists('unit_price_tax_incl', $row)) {
                 $rawUnit = $row['unit_price_tax_incl'];
@@ -164,6 +246,25 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         }
 
         return $products;
+    }
+
+    /**
+     * Round a numeric amount using PrestaShop's Tools::ps_round when available,
+     * formatting with dot decimal separator to the currency precision.
+     *
+     * @param mixed $amount
+     */
+    public static function roundAmount($amount, int $precision): string
+    {
+        $precision = max(0, $precision);
+        $floatVal = (float) $amount;
+        if (class_exists('\\Tools') && method_exists('\\Tools', 'ps_round')) {
+            $rounded = (float) \Tools::ps_round($floatVal, $precision);
+        } else {
+            $rounded = round($floatVal, $precision, PHP_ROUND_HALF_UP);
+        }
+
+        return number_format($rounded, $precision, '.', '');
     }
 
     private function usesTaxIncludedDisplay(int $customerId): bool
@@ -313,9 +414,6 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
             return false;
         }
 
-        // Order::hasBeenPaid() checks the order-state history for any state whose
-        // `paid` flag is set — the correct "already paid" signal for the
-        // roll-back guard.
         return (bool) $order->hasBeenPaid();
     }
 
@@ -339,7 +437,8 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         // No-op if the order is already in the target state (avoids duplicate
         // history rows when the server re-delivers the same terminal event).
         $alreadyInState = (int) $order->getCurrentState() === $orderStateId;
-        $lastHistoryState = (int) \Db::getInstance()->getValue('SELECT id_order_state FROM `' . _DB_PREFIX_
+        $prefix = defined('_DB_PREFIX_') ? (string) _DB_PREFIX_ : '';
+        $lastHistoryState = (int) $this->db()->getValue('SELECT id_order_state FROM `' . $prefix
             . 'order_history` WHERE id_order = ' . $orderId . ' ORDER BY id_order_history DESC', false);
         if ($alreadyInState && $lastHistoryState === $orderStateId) {
             return;
@@ -348,19 +447,35 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         $history = new \OrderHistory();
         $history->id_order = $orderId;
         $history->id_order_state = $orderStateId;
-        // 2-arg form: do not reuse an existing payment — a hosted-checkout order
-        // created in the awaiting state has no OrderPayment yet, so the paid
-        // transition records one. addWithemail($autodate = true): always date the
-        // history row; the buyer email is driven by the target OrderState's
-        // send_email flag, not an argument here.
         if (!$alreadyInState) {
             $history->changeIdOrderState($orderStateId, $order);
         }
-        if (!$history->addWithemail(true)) {
+
+        $addedWithEmail = $history->addWithemail(true);
+        $savedOrder = new \Order($orderId);
+        $statePersisted = \Validate::isLoadedObject($savedOrder)
+            && (int) $savedOrder->getCurrentState() === $orderStateId;
+
+        if (!$addedWithEmail) {
+            // OrderHistory::addWithemail() persists the order_history row and
+            // updates orders.current_state BEFORE sending SMTP mail. If mail
+            // fails after the DB write succeeded, do not roll back or fail the
+            // webhook — log the mail warning and let tx_hash note, snapshot
+            // finalization, and dedup commit proceed cleanly.
+            if ((int) $history->id > 0 && $statePersisted) {
+                $this->log('PrestaShop order state persisted, but notification email failed.', array(
+                    'id_order' => $orderId,
+                    'id_order_state' => $orderStateId,
+                    'id_order_history' => (int) $history->id,
+                ));
+
+                return;
+            }
+
             throw new \RuntimeException('PrestaShop order history could not be saved.');
         }
-        $savedOrder = new \Order($orderId);
-        if (!\Validate::isLoadedObject($savedOrder) || (int) $savedOrder->getCurrentState() !== $orderStateId) {
+
+        if (!$statePersisted) {
             throw new \RuntimeException('PrestaShop order state was not persisted.');
         }
     }
@@ -368,7 +483,7 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
     public function orderStateId($actionKey)
     {
         $key = isset(self::STATE_KEYS[$actionKey]) ? self::STATE_KEYS[$actionKey] : 'PAYMOS_OS_PENDING';
-        $stateId = (int) \Configuration::get($key);
+        $stateId = $this->readStateConfig($key);
         if ($stateId > 0) {
             return $stateId;
         }
@@ -376,7 +491,7 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         // Manual-review has no core fallback; default it to the awaiting state so
         // a held order never silently lands in an unknown state.
         if ($actionKey === 'manual_review') {
-            return (int) \Configuration::get('PAYMOS_OS_PENDING');
+            return $this->readStateConfig('PAYMOS_OS_PENDING');
         }
 
         return $stateId;
@@ -390,8 +505,11 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
             throw new \RuntimeException('PrestaShop order for note was not found.');
         }
 
+        $text = (string) $note;
         $message = new \Message();
-        $message->message = \Tools::substr((string) $note, 0, 1600);
+        $message->message = function_exists('mb_substr')
+            ? mb_substr($text, 0, 1600, 'UTF-8')
+            : substr($text, 0, 1600);
         $message->id_order = (int) $order->id;
         $message->id_cart = (int) $order->id_cart;
         $message->id_customer = (int) $order->id_customer;
@@ -410,5 +528,37 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
 
         // Severity 3 = error in PrestaShop's log levels.
         \PrestaShopLogger::addLog($line, 3, null, 'PaymosPrestaShop');
+    }
+
+    private function readStateConfig(string $key): int
+    {
+        if (in_array($key, self::GLOBAL_STATE_KEYS, true) && method_exists('\\Configuration', 'getGlobalValue')) {
+            $global = (int) \Configuration::getGlobalValue($key);
+            if ($global > 0) {
+                return $global;
+            }
+        }
+
+        return (int) \Configuration::get($key);
+    }
+
+    /**
+     * @return object
+     */
+    private function db()
+    {
+        return $this->db !== null ? $this->db : \Db::getInstance();
+    }
+
+    /**
+     * @param object $db
+     */
+    private function escapeLockName($db, string $name): string
+    {
+        if (is_object($db) && method_exists($db, 'escape')) {
+            return (string) $db->escape($name, true);
+        }
+
+        return addslashes($name);
     }
 }

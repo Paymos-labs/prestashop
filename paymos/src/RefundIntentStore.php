@@ -1,4 +1,11 @@
 <?php
+/**
+ * Durable refund intent, locking, and projection marker store for PrestaShop.
+ *
+ * @author    Paymos
+ * @copyright Paymos
+ * @license   https://opensource.org/licenses/MIT MIT License
+ */
 
 declare(strict_types=1);
 
@@ -13,6 +20,10 @@ use Paymos\Plugin\RefundIntentPage;
 use Paymos\Plugin\RefundIntentStoreInterface;
 use Paymos\Plugin\RefundStates;
 use Paymos\Plugin\VerifiedRefund;
+
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
 
 final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateStoreInterface
 {

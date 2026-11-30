@@ -39,6 +39,15 @@ function check_native($condition, $message)
 check_native(_PS_VERSION_ === $argv[2], 'Exact native PrestaShop version ' . _PS_VERSION_ . ' / PHP ' . PHP_VERSION);
 $context = Context::getContext();
 $context->employee = new Employee(1);
+if (isset($context->cookie) && is_object($context->cookie)) {
+    $context->cookie->id_employee = (int) $context->employee->id;
+    $context->cookie->passwd = $context->employee->passwd;
+    $context->cookie->profile = (int) $context->employee->id_profile;
+    if (isset($context->employee->session_token)) {
+        $context->cookie->session_token = $context->employee->session_token;
+    }
+}
+Configuration::updateValue('PS_COOKIE_CHECKIP', 0);
 $context->currency = Currency::getDefaultCurrency();
 // Follow the platform's own bin/console bootstrap. Module::install updates
 // translation tables through SymfonyContainer; config.inc.php alone has no
