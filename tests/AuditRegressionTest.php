@@ -1169,6 +1169,14 @@ function test_audit_18_uninstall_drops_all_refund_tables_cron_migrates_and_error
         assertContainsValue($table, $allDrops, 'Uninstall drops ' . $table . ' when no refund history exists.');
     }
 
+    // BUG-1198: Non-empty invoice history preserves paymos_invoice and refund tables even with zero refund intents.
+    $dbWithInvoice = new PrestaShopRefundTestDb();
+    $dbWithInvoice->tables['invoice'] = array(array('paymos_invoice_id' => 'inv_paid_1'));
+    Migrations::uninstall($dbWithInvoice);
+    $dropsWithInvoice = array_values(array_filter($dbWithInvoice->queries, static function ($sql) { return strpos($sql, 'DROP TABLE') === 0; }));
+    assertSameValue(1, count($dropsWithInvoice), 'Uninstall with non-empty invoice table drops only webhook events, preserving invoice bindings.');
+    assertContainsValue('paymos_webhook_event', $dropsWithInvoice[0], 'Only webhook event dedup table is dropped.');
+
     $cronSource = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'cron/reconcile.php');
     assertContainsValue('Migrations::install(', $cronSource, 'cron/reconcile.php ensures schema via Migrations::install().');
     assertFalseValue(strpos($cronSource, "echo 'Paymos reconcile failed: ' . \$e->getMessage()") !== false, 'cron/reconcile.php masks raw exception message in output.');

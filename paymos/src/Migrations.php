@@ -97,15 +97,20 @@ final class Migrations
     public static function uninstall($db)
     {
         $db->execute('DROP TABLE IF EXISTS `' . self::table(self::EVENTS_TABLE) . '`');
-        $hasRefundHistory = false;
-        foreach (array('intent', 'unbound') as $name) {
-            $table = self::table('paymos_refund_' . $name);
+        $hasFinancialHistory = false;
+        $historyTables = array(
+            self::table(self::INVOICES_TABLE),
+            self::table('paymos_refund_intent'),
+            self::table('paymos_refund_projection'),
+            self::table('paymos_refund_unbound'),
+        );
+        foreach ($historyTables as $table) {
             if (count($db->getRows('SHOW TABLES LIKE \'' . $db->escape($table) . '\'')) > 0
                 && count($db->getRows('SELECT * FROM `' . $table . '` LIMIT 1')) > 0) {
-                $hasRefundHistory = true;
+                $hasFinancialHistory = true;
             }
         }
-        if (!$hasRefundHistory) {
+        if (!$hasFinancialHistory) {
             $db->execute('DROP TABLE IF EXISTS `' . self::table(self::INVOICES_TABLE) . '`');
             foreach (array('installation', 'intent', 'projection', 'unbound') as $name) {
                 $db->execute('DROP TABLE IF EXISTS `' . self::table('paymos_refund_' . $name) . '`');

@@ -72,21 +72,23 @@ final class PrestaShopRefundTestDb implements PaymosPrestaShop\DbInterface
     public function getRows($sql)
     {
         $this->queries[] = $sql;
-        if (preg_match('/SHOW TABLES LIKE \'[^\']*paymos_refund_(\w+)\'/', $sql, $show)) {
-            return isset($this->tables[$show[1]]) ? array(array('table' => $show[1])) : array();
+        if (preg_match('/SHOW TABLES LIKE \'[^\']*paymos_(?:refund_(\w+)|(invoice))\'/', $sql, $show)) {
+            $key = $show[1] !== '' ? $show[1] : $show[2];
+            return isset($this->tables[$key]) ? array(array('table' => $key)) : array();
         }
-        if (!preg_match('/FROM `[^`]*paymos_refund_(\w+)`(?: WHERE (.*?))?(?: ORDER BY .*?)?(?: LIMIT (\d+))?$/s', $sql, $m)) {
+        if (!preg_match('/FROM `[^`]*paymos_(?:refund_(\w+)|(invoice))`(?: WHERE (.*?))?(?: ORDER BY .*?)?(?: LIMIT (\d+))?$/s', $sql, $m)) {
             throw new RuntimeException('Unexpected fake SELECT: ' . $sql);
         }
+        $tableKey = $m[1] !== '' ? $m[1] : $m[2];
         $rows = array();
-        foreach ($this->tables[$m[1]] ?? array() as $row) {
-            if ($this->matches($row, $m[2] ?? '')) { $rows[] = $row; }
+        foreach ($this->tables[$tableKey] ?? array() as $row) {
+            if ($this->matches($row, $m[3] ?? '')) { $rows[] = $row; }
         }
         if (strpos($sql, 'ORDER BY `next_due`') !== false) {
             usort($rows, static function ($a, $b) { return array($a['next_due'], $a['operation_id'] ?? $a['withdrawal_id'])
                 <=> array($b['next_due'], $b['operation_id'] ?? $b['withdrawal_id']); });
         }
-        return isset($m[3]) && $m[3] !== '' ? array_slice($rows, 0, (int) $m[3]) : $rows;
+        return isset($m[4]) && $m[4] !== '' ? array_slice($rows, 0, (int) $m[4]) : $rows;
     }
 
     private function matches(array $row, string $where): bool
