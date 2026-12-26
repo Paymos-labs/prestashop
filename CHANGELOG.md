@@ -8,6 +8,13 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.8.16] - 2026-12-26
+
+- chore: bundle Paymos PHP SDK v1.13.4
+
+### Fixed
+- **Untranslated back office labels:** The connection and refund panels showed 15 labels in English on German, Spanish, Russian, Turkish and Chinese stores. They now follow the back office language.
+
 ## [1.8.15] - 2026-12-08
 
 - fix(wave4b2): CMS pre-POST create durability, Drupal external refund backoff & uninstall invoice-history guards (BUG-1198)
