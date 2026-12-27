@@ -341,6 +341,8 @@ namespace {
         public static $modulesById = array();
         /** @var array<string, array<int, object>> */
         public static $byReference = array();
+        /** @var bool */
+        public static $paid = true;
 
         public function __construct($id)
         {
@@ -361,7 +363,7 @@ namespace {
 
         public function hasBeenPaid()
         {
-            return true;
+            return self::$paid;
         }
 
         public function hasBeenDelivered()

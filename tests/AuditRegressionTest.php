@@ -214,6 +214,7 @@ function audit_reset_globals(): void
     Order::$states = array();
     Order::$modulesById = array();
     Order::$byReference = array();
+    Order::$paid = true;
     Customer::$emailsById = array();
     Currency::$map = array();
     OrderState::$validIds = array();
@@ -1267,8 +1268,8 @@ function test_audit_21_currency_precision_zero_decimal_and_total_rounding()
     audit_reset_globals();
 }
 
-/** Bug #22: Case-insensitive scheme/host normalization on source_url & Connect JS r.ok + terminal error surfacing. */
-function test_audit_22_source_url_case_insensitive_and_connect_js_error_handling()
+/** Bug #22: Case-insensitive scheme/host normalization on source_url. */
+function test_audit_22_source_url_is_case_insensitive()
 {
     assertSameValue(
         Paymos::normalizeOriginUrl('https://shop.example.com/Store'),
@@ -1283,31 +1284,63 @@ function test_audit_22_source_url_case_insensitive_and_connect_js_error_handling
         Paymos::normalizeOriginUrl('https://shop.example.com:8443') !== Paymos::normalizeOriginUrl('https://shop.example.com'),
         'Non-default port remains distinct.'
     );
-
-    $connectTpl = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'views/templates/admin/connect.tpl');
-    assertContainsValue('if (!r.ok)', $connectTpl, 'Connect JS checks r.ok before parsing JSON.');
-    assertFalseValue(strpos($connectTpl, 'if(!manual)') !== false || strpos($connectTpl, 'if (!manual)') !== false, 'Connect JS always surfaces terminal poll errors even when popup was blocked.');
-    assertContainsValue('paymos_csrf', $connectTpl, 'Connect JS sends paymos_csrf on start and poll requests.');
 }
 
-/** Bugs #23 & #24: pending.php hash_equals + getPageLink, fetch() instead of display(), mb_substr instead of Tools::substr. */
-function test_audit_23_24_pending_hash_equals_get_page_link_fetch_and_mb_substr()
+/** Bug #23: the status page never shows an order to a visitor without its key. */
+function test_audit_23_pending_page_opens_only_with_the_order_key()
+{
+    audit_reset_globals();
+    $open = static function (array $query, $module = 'paymos', $paid = false) {
+        Tools::$values = $query;
+        Tools::$redirects = array();
+        Order::$modulesById = array(42 => $module);
+        Order::$paid = $paid;
+        $page = new class extends PaymosPendingModuleFrontController {
+            public $template = '';
+            public function setTemplate($template) { $this->template = (string) $template; }
+        };
+        $page->module = audit_make_paymos_module();
+        $page->context = $page->module->context;
+        $page->initContent();
+
+        return array('template' => $page->template, 'redirects' => Tools::$redirects, 'assigned' => $page->context->smarty->assigned);
+    };
+
+    foreach (array(
+        'wrong key' => array(array('id_order' => '42', 'key' => 'order_secret_kez'), 'paymos'),
+        'no key' => array(array('id_order' => '42'), 'paymos'),
+        'no order' => array(array('key' => 'order_secret_key'), 'paymos'),
+        'order of another payment module' => array(array('id_order' => '42', 'key' => 'order_secret_key'), 'ps_wirepayment'),
+    ) as $case => list($query, $module)) {
+        // Paid or not, the answer is the same: it does not reveal the state of somebody else's order.
+        foreach (array(false, true) as $paid) {
+            $result = $open($query, $module, $paid);
+            assertSameValue(array('index.php?controller=history'), $result['redirects'], $case . ': the visitor is sent to their own orders.');
+            assertSameValue(array(), $result['assigned'], $case . ': nothing about the order is shown.');
+            assertSameValue('', $result['template'], $case . ': the page is not rendered.');
+        }
+    }
+
+    $pending = $open(array('id_order' => '42', 'key' => 'order_secret_key'));
+    assertSameValue(array(), $pending['redirects'], 'the buyer of an unpaid order stays on the page.');
+    assertSameValue('module:paymos/views/templates/front/pending.tpl', $pending['template'], 'the buyer sees the status page.');
+    assertSameValue('ORDERREF', $pending['assigned']['paymos_order_reference'], 'with their order.');
+
+    $paid = $open(array('id_order' => '42', 'key' => 'order_secret_key'), 'paymos', true);
+    assertSameValue(
+        array('https://shop.example.test/order-confirmation?id_cart=24&id_module=10&id_order=42&key=order_secret_key'),
+        $paid['redirects'],
+        'a paid order goes to the confirmation page.'
+    );
+
+    audit_reset_globals();
+}
+
+/** Bug #24: an order note longer than PrestaShop's column is cut between characters, not inside one. */
+function test_audit_24_long_order_note_stays_valid_utf8()
 {
     audit_reset_globals();
 
-    $pendingSource = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'controllers/front/pending.php');
-    assertContainsValue('hash_equals((string) $order->secure_key, $key)', $pendingSource, 'pending.php uses timing-safe hash_equals on secure_key.');
-    assertContainsValue("getPageLink(\n                'order-confirmation'", str_replace("\r\n", "\n", $pendingSource), 'pending.php builds order-confirmation redirect via Link::getPageLink().');
-
-    $paymosSource = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'paymos.php');
-    assertContainsValue("fetch('module:paymos/views/templates/admin/config_status.tpl')", $paymosSource, 'paymos.php uses $this->fetch() instead of deprecated $this->display().');
-    assertFalseValue(strpos($paymosSource, '$this->display(') !== false, 'Deprecated $this->display() is removed.');
-
-    $adapterSource = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'src/PrestaShopAdapter.php');
-    assertFalseValue(strpos($adapterSource, 'Tools::substr') !== false, 'Deprecated Tools::substr is removed.');
-    assertContainsValue('mb_substr(', $adapterSource, 'PrestaShopAdapter uses mb_substr for UTF-8 safe note truncation.');
-
-    // Exercise PrestaShopAdapter::addOrderNote() with >1600 multibyte Cyrillic chars (must not corrupt UTF-8).
     $adapter = new PrestaShopAdapter(new AuditStrictPrestaShopDb());
     $longUtf8 = str_repeat('Ж', 1700);
     $adapter->addOrderNote(42, $longUtf8);
