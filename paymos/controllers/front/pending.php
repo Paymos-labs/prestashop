@@ -75,13 +75,33 @@ class PaymosPendingModuleFrontController extends ModuleFrontController
             $manualReviewStateId = (int) Configuration::get('PAYMOS_OS_MANUAL_REVIEW');
         }
 
+        $orderShopId = isset($order->id_shop) && (int) $order->id_shop > 0 ? (int) $order->id_shop : null;
+        $shopGroupId = ($orderShopId !== null && class_exists('Shop') && method_exists('Shop', 'getGroupFromShop'))
+            ? ((int) Shop::getGroupFromShop($orderShopId) ?: null)
+            : null;
+        $rawMode = $orderShopId !== null
+            ? (string) Configuration::get('PAYMOS_MODE', null, $shopGroupId, $orderShopId)
+            : (string) Configuration::get('PAYMOS_MODE');
+        $activeMode = \Paymos\Plugin\EnvironmentGuard::normalize($rawMode);
+        if ($activeMode === '' && $rawMode === '' && $this->module && method_exists($this->module, 'paymosSettings')) {
+            try {
+                $shopSettings = $this->module->paymosSettings($orderShopId);
+                $activeMode = \Paymos\Plugin\EnvironmentGuard::normalize(
+                    isset($shopSettings['PAYMOS_MODE']) ? $shopSettings['PAYMOS_MODE'] : ''
+                );
+            } catch (\Throwable $e) {
+                $activeMode = '';
+            }
+        }
+
         $page = \PaymosPrestaShop\PendingPage::decide(
             (int) $order->getCurrentState(),
             (int) Configuration::get('PS_OS_ERROR'),
             $manualReviewStateId,
             (string) Tools::getValue(\PaymosPrestaShop\PendingPage::REVIEW_PARAM) === '1',
             is_array($invoice) ? $invoice : null,
-            (string) Tools::getValue(\PaymosPrestaShop\PendingPage::FAILED_PARAM) === '1'
+            (string) Tools::getValue(\PaymosPrestaShop\PendingPage::FAILED_PARAM) === '1',
+            $activeMode
         );
 
         $this->context->smarty->assign(array(

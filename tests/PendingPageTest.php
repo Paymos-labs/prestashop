@@ -158,3 +158,88 @@ function test_prestashop_review_strings_are_in_every_catalogue()
 
     assertSameValue(PRESTASHOP_REVIEW_MESSAGE, prestashop_translations('en')[$messageKey], 'en: the message is the SDK text.');
 }
+
+function test_prestashop_pending_page_hides_sandbox_resume_url_when_mode_is_live()
+{
+    $sandboxInvoice = array(
+        'payment_url' => 'https://pay.paymos.test/inv_sandbox',
+        'status' => 'awaiting_payment',
+        'environment' => 'sandbox',
+    );
+    $liveInvoice = array(
+        'payment_url' => 'https://pay.paymos.io/inv_live',
+        'status' => 'awaiting_payment',
+        'environment' => 'live',
+    );
+
+    $sandboxInLive = PendingPage::decide(
+        PRESTASHOP_TEST_PENDING_STATE,
+        PRESTASHOP_TEST_ERROR_STATE,
+        PRESTASHOP_TEST_REVIEW_STATE,
+        false,
+        $sandboxInvoice,
+        false,
+        'live'
+    );
+    assertSameValue(PendingPage::VIEW_PROCESSING, $sandboxInLive['view'], 'mismatched environment stays on processing view.');
+    assertSameValue('', $sandboxInLive['resume_url'], 'sandbox payment_url must be hidden when active PAYMOS_MODE is live.');
+
+    $liveInSandbox = PendingPage::decide(
+        PRESTASHOP_TEST_PENDING_STATE,
+        PRESTASHOP_TEST_ERROR_STATE,
+        PRESTASHOP_TEST_REVIEW_STATE,
+        false,
+        $liveInvoice,
+        false,
+        'sandbox'
+    );
+    assertSameValue('', $liveInSandbox['resume_url'], 'live payment_url must be hidden when active PAYMOS_MODE is sandbox.');
+
+    $liveInLive = PendingPage::decide(
+        PRESTASHOP_TEST_PENDING_STATE,
+        PRESTASHOP_TEST_ERROR_STATE,
+        PRESTASHOP_TEST_REVIEW_STATE,
+        false,
+        $liveInvoice,
+        false,
+        'live'
+    );
+    assertSameValue('https://pay.paymos.io/inv_live', $liveInLive['resume_url'], 'matching live invoice still offers resume_url.');
+
+    $sandboxInSandbox = PendingPage::decide(
+        PRESTASHOP_TEST_PENDING_STATE,
+        PRESTASHOP_TEST_ERROR_STATE,
+        PRESTASHOP_TEST_REVIEW_STATE,
+        false,
+        $sandboxInvoice,
+        false,
+        'sandbox'
+    );
+    assertSameValue('https://pay.paymos.test/inv_sandbox', $sandboxInSandbox['resume_url'], 'matching sandbox invoice still offers resume_url.');
+
+    $missingEnvInLive = PendingPage::decide(
+        PRESTASHOP_TEST_PENDING_STATE,
+        PRESTASHOP_TEST_ERROR_STATE,
+        PRESTASHOP_TEST_REVIEW_STATE,
+        false,
+        array('payment_url' => 'https://pay.paymos.test/inv_unknown', 'status' => 'awaiting_payment'),
+        false,
+        'live'
+    );
+    assertSameValue('', $missingEnvInLive['resume_url'], 'invoice without environment fails closed when activeMode is provided.');
+
+    $disconnectedMode = PendingPage::decide(
+        PRESTASHOP_TEST_PENDING_STATE,
+        PRESTASHOP_TEST_ERROR_STATE,
+        PRESTASHOP_TEST_REVIEW_STATE,
+        false,
+        $sandboxInvoice,
+        false,
+        ''
+    );
+    assertSameValue('', $disconnectedMode['resume_url'], 'empty/invalid activeMode fails closed.');
+
+    $pendingSource = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'controllers/front/pending.php');
+    assertContainsValue("Configuration::get('PAYMOS_MODE'", $pendingSource, 'pending.php resolves PAYMOS_MODE for the order shop.');
+    assertContainsValue('EnvironmentGuard::normalize', $pendingSource, 'pending.php normalizes active mode before PendingPage::decide().');
+}

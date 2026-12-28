@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
+use Paymos\Plugin\EnvironmentGuard;
+
 if (!defined('_PS_VERSION_')) {
     exit;
 }
@@ -50,9 +52,10 @@ final class PendingPage
      * @param bool                      $replacementBlocked  REVIEW_PARAM was set.
      * @param array<string, mixed>|null $invoice             The stored invoice row, if any.
      * @param bool                      $checkoutFailed      FAILED_PARAM was set.
+     * @param string|null               $activeMode          Active shop PAYMOS_MODE ('sandbox'|'live'|''); null skips environment check for legacy callers.
      * @return array{view: string, resume_url: string}
      */
-    public static function decide($currentStateId, $errorStateId, $manualReviewStateId, $replacementBlocked, $invoice, $checkoutFailed = false)
+    public static function decide($currentStateId, $errorStateId, $manualReviewStateId, $replacementBlocked, $invoice, $checkoutFailed = false, $activeMode = null)
     {
         if ($replacementBlocked) {
             return array('view' => self::VIEW_REVIEW, 'resume_url' => '');
@@ -63,7 +66,13 @@ final class PendingPage
         }
 
         $resumeUrl = '';
-        if ((int) $currentStateId !== (int) $manualReviewStateId
+        $environmentAllowed = $activeMode === null
+            || EnvironmentGuard::isSettlementAllowed(
+                is_array($invoice) && array_key_exists('environment', $invoice) ? $invoice['environment'] : null,
+                $activeMode
+            );
+        if ($environmentAllowed
+            && (int) $currentStateId !== (int) $manualReviewStateId
             && is_array($invoice)
             && !empty($invoice['payment_url'])
             && self::isResumable(isset($invoice['status']) ? (string) $invoice['status'] : '')) {

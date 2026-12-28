@@ -20,6 +20,7 @@ use Paymos\Exception\ServerException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Exception\UnavailableException;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\EventStoreInterface;
@@ -62,18 +63,23 @@ final class CallbackProcessor
     /** @var RefundAdapter|null */
     private $refundAdapter;
 
+    /** @var callable|null */
+    private $settingsResolver;
+
     public function __construct(
         PrestaShopAdapterInterface $prestashop,
         InvoiceStoreInterface $invoiceStore,
         EventStoreInterface $eventStore,
         ?callable $clientFactory = null,
-        ?RefundAdapter $refundAdapter = null
+        ?RefundAdapter $refundAdapter = null,
+        ?callable $settingsResolver = null
     ) {
         $this->prestashop = $prestashop;
         $this->invoiceStore = $invoiceStore;
         $this->eventStore = $eventStore;
         $this->clientFactory = $clientFactory;
         $this->refundAdapter = $refundAdapter;
+        $this->settingsResolver = $settingsResolver;
     }
 
     /**
@@ -205,11 +211,13 @@ final class CallbackProcessor
      * from the API directly, so it is wrapped in a synthetic event and applied
      * WITHOUT a second reverse-verify (it would just re-fetch the same object).
      *
-     * @param array<string, mixed> $invoice
-     * @param array<string, mixed> $row
+     * @param array<string, mixed>  $invoice
+     * @param array<string, mixed>  $row
+     * @param mixed                 $now
+     * @param array<string, string> $settings
      * @return bool
      */
-    public function applyTrustedInvoice(array $invoice, array $row, $now)
+    public function applyTrustedInvoice(array $invoice, array $row, $now, array $settings = array())
     {
         $invoiceId = $this->field($invoice, array('invoice_id'));
         $status = $this->field($invoice, array('status'));
@@ -220,7 +228,7 @@ final class CallbackProcessor
             'data' => $invoice,
         ));
 
-        return $this->applyEventToOrder($event, (string) $row['environment'], $row, false);
+        return $this->applyEventToOrder($event, (string) $row['environment'], $row, false, $settings);
     }
 
     private function resultForThrowable(\Throwable $e): CallbackResult
@@ -299,13 +307,19 @@ final class CallbackProcessor
 
     private function applyOwnedEvent(WebhookEvent $event, $environment, array $row, $reverseVerify, array $settings)
     {
+        $orderSettings = $this->settingsForRow($row, $settings);
+        $activeMode = $this->resolveActiveMode($row, $orderSettings);
+
         if (InvoiceCreation::isPending($row)) {
             // A crash after the API accepted create leaves a recoverable intent.
             // Resolve it through the API, never bind an invoice from the webhook alone.
             if ((string) $row['environment'] !== (string) $environment || (string) $row['project_id'] !== $event->projectId()) {
                 throw new \RuntimeException('Paymos event does not match the creation intent.');
             }
-            $row = InvoiceCreation::recover($row, $this->invoiceStore, $this->client($environment, $settings), function (): void {
+            if (!EnvironmentGuard::isSettlementAllowed($environment, $activeMode)) {
+                return $this->handleEnvironmentMismatch($event, $row, $environment, $activeMode);
+            }
+            $row = InvoiceCreation::recover($row, $this->invoiceStore, $this->client($environment, $orderSettings), function (): void {
                 if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
                     $this->prestashop->assertOrderLockOwned();
                 }
@@ -313,8 +327,12 @@ final class CallbackProcessor
         }
         $this->assertRowMatchesEvent($row, $event, $environment);
 
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $activeMode)) {
+            return $this->handleEnvironmentMismatch($event, $row, $environment, $activeMode);
+        }
+
         if ($reverseVerify && $this->requiresReverseVerify($event)) {
-            $result = (new InvoiceReverseVerifier($this->client($environment, $settings)))->verify($event, array(
+            $result = (new InvoiceReverseVerifier($this->client($environment, $orderSettings)))->verify($event, array(
                 'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
@@ -399,17 +417,105 @@ final class CallbackProcessor
     {
         $payload = $event->toArray();
         $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
-        if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
-            throw new \RuntimeException('Paymos webhook payload is missing a boolean is_test flag.');
+        if (!array_key_exists('is_test', $data) || !EnvironmentGuard::matchesIsTest($data['is_test'], $environment)) {
+            throw new \RuntimeException('Paymos webhook payload is missing or mismatched boolean is_test flag.');
+        }
+    }
+
+    /**
+     * Resolve settings for the owning shop of the matched order (order.id_shop)
+     * rather than the ambient HTTP request shop context.
+     *
+     * @param array<string, mixed>  $row
+     * @param array<string, string> $fallbackSettings
+     * @return array<string, string>
+     */
+    private function settingsForRow(array $row, array $fallbackSettings): array
+    {
+        if ($this->settingsResolver === null) {
+            return $fallbackSettings;
         }
 
-        $isTest = $data['is_test'];
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
+        $orderId = isset($row['id_order']) ? (int) $row['id_order'] : 0;
+        if ($orderId <= 0) {
+            return $fallbackSettings;
         }
-        if ($environment === 'live' && $isTest !== false) {
-            throw new \RuntimeException('Live webhook payload is marked as test.');
+
+        $order = $this->prestashop->getOrder($orderId);
+        $idShop = isset($order['id_shop']) ? (int) $order['id_shop'] : 0;
+        if ($idShop <= 0 && method_exists($this->prestashop, 'orderShopId')) {
+            $idShop = (int) $this->prestashop->orderShopId($orderId);
         }
+        if ($idShop <= 0) {
+            return $fallbackSettings;
+        }
+
+        $resolved = call_user_func($this->settingsResolver, $idShop);
+
+        return is_array($resolved) ? $resolved : $fallbackSettings;
+    }
+
+    /**
+     * @param array<string, mixed>  $row
+     * @param array<string, string> $settings
+     */
+    private function resolveActiveMode(array $row, array $settings): string
+    {
+        if (array_key_exists('PAYMOS_MODE', $settings)) {
+            return EnvironmentGuard::normalize($settings['PAYMOS_MODE']);
+        }
+
+        if (method_exists($this->prestashop, 'shopMode')) {
+            $orderId = isset($row['id_order']) ? (int) $row['id_order'] : 0;
+            $order = $orderId > 0 ? $this->prestashop->getOrder($orderId) : array();
+            $idShop = isset($order['id_shop']) ? (int) $order['id_shop'] : 0;
+
+            return EnvironmentGuard::normalize($this->prestashop->shopMode($idShop > 0 ? $idShop : null));
+        }
+
+        return '';
+    }
+
+    /**
+     * Fail closed on active-environment mismatch: never call PS_OS_PAYMENT;
+     * move unpaid orders to manual review with an idempotent mismatch note on
+     * paid/paid_over events and acknowledge non-5xx so the server does not retry.
+     *
+     * @param array<string, mixed> $row
+     */
+    private function handleEnvironmentMismatch(WebhookEvent $event, array $row, $environment, string $activeMode): bool
+    {
+        $action = StatusMapper::invoiceAction($event->type(), $event->status());
+        $orderId = (int) $row['id_order'];
+        $invoiceId = $event->invoiceId() !== '' ? $event->invoiceId() : (string) ($row['paymos_invoice_id'] ?? '');
+
+        $this->prestashop->log('Paymos blocked settlement due to environment mismatch.', array(
+            'reason' => 'environment_mismatch',
+            'id_order' => $orderId,
+            'invoice_id' => $invoiceId,
+            'attempt_environment' => EnvironmentGuard::normalize($environment),
+            'active_environment' => $activeMode !== '' ? $activeMode : 'disconnected',
+            'action' => $action,
+        ));
+
+        if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !$this->prestashop->orderHasBeenPaid($orderId)) {
+            $order = $this->prestashop->getOrder($orderId);
+            $reviewStateId = $this->prestashop->orderStateId('manual_review');
+            $alreadyInReview = isset($order['current_state']) && (int) $order['current_state'] === (int) $reviewStateId;
+
+            if (count($order) > 0 && !$alreadyInReview) {
+                if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
+                    $this->prestashop->assertOrderLockOwned();
+                }
+                $this->prestashop->setOrderState($orderId, $reviewStateId);
+                $this->prestashop->addOrderNote(
+                    $orderId,
+                    EnvironmentGuard::mismatchNote($invoiceId, $environment, $activeMode)
+                );
+            }
+        }
+
+        return false;
     }
 
     private function requiresReverseVerify(WebhookEvent $event)
@@ -430,7 +536,7 @@ final class CallbackProcessor
     private function client($environment, array $settings)
     {
         if ($this->clientFactory !== null) {
-            return call_user_func($this->clientFactory, $environment);
+            return call_user_func($this->clientFactory, $environment, $settings);
         }
 
         return new Client(Config::fromSettingsForEnvironment($settings, $environment)->clientConfigForEnvironment($environment));

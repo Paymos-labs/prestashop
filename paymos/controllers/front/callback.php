@@ -59,13 +59,17 @@ class PaymosCallbackModuleFrontController extends ModuleFrontController
         try {
             \PaymosPrestaShop\Migrations::install(new \PaymosPrestaShop\PrestaShopDb());
 
+            $module = $this->module;
             $result = (new \PaymosPrestaShop\CallbackProcessor(
                 new \PaymosPrestaShop\PrestaShopAdapter(),
                 new \PaymosPrestaShop\InvoiceStore(new \PaymosPrestaShop\PrestaShopDb()),
                 new \PaymosPrestaShop\EventStore(new \PaymosPrestaShop\PrestaShopDb()),
                 null,
-                \PaymosPrestaShop\RefundAdapter::forModule($this->module)
-            ))->handle($rawBody === false ? '' : $rawBody, $signature, $this->module->paymosSettings());
+                \PaymosPrestaShop\RefundAdapter::forModule($module),
+                static function ($idShop) use ($module) {
+                    return $module->paymosSettings((int) $idShop);
+                }
+            ))->handle($rawBody === false ? '' : $rawBody, $signature, $module->paymosSettings());
 
             $this->respond($result->statusCode(), $result->body());
         } catch (\Throwable $e) {

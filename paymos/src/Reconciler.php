@@ -13,6 +13,7 @@ namespace PaymosPrestaShop;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 
 if (!defined('_PS_VERSION_')) {
@@ -69,7 +70,16 @@ final class Reconciler
         foreach ($this->store->findUnpaidRecent(50, $now - 86400) as $row) {
             try {
                 $rowSettings = $this->settingsForRow($row, $settings);
+                $rowActiveMode = $this->resolveActiveMode($row, $rowSettings);
                 if (InvoiceCreation::isPending($row)) {
+                    if (!EnvironmentGuard::isSettlementAllowed(isset($row['environment']) ? $row['environment'] : null, $rowActiveMode)) {
+                        $this->prestashop->log('Paymos reconcile skipped pending intent due to environment mismatch.', array(
+                            'reason' => 'environment_mismatch',
+                            'row' => $row,
+                            'active_environment' => $rowActiveMode !== '' ? $rowActiveMode : 'disconnected',
+                        ));
+                        continue;
+                    }
                     $recover = function () use ($row, $rowSettings): array {
                         $fresh = $this->store->findByExternalOrderId((string) $row['external_order_id']);
                         if (!is_array($fresh)) {
@@ -105,12 +115,24 @@ final class Reconciler
                 // Invoices still in awaiting_client / created are valid and not
                 // mismatched — simply skip them cleanly until state advances.
                 $status = $this->field($invoice, array('status'));
-                if (StatusMapper::invoiceAction('', $status) === StatusMapper::ACTION_IGNORE) {
+                $action = StatusMapper::invoiceAction('', $status);
+                if ($action === StatusMapper::ACTION_IGNORE) {
                     continue;
                 }
 
-                $applied = (new CallbackProcessor($this->prestashop, $this->store, new InMemoryEventStore(), $this->clientFactory))
-                    ->applyTrustedInvoice($invoice, $row, $now);
+                if (!EnvironmentGuard::isSettlementAllowed(isset($row['environment']) ? $row['environment'] : null, $rowActiveMode)
+                    && $action !== StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                    $this->prestashop->log('Paymos reconcile skipped non-paid invoice due to environment mismatch.', array(
+                        'reason' => 'environment_mismatch',
+                        'row' => $row,
+                        'status' => $status,
+                        'active_environment' => $rowActiveMode !== '' ? $rowActiveMode : 'disconnected',
+                    ));
+                    continue;
+                }
+
+                $applied = (new CallbackProcessor($this->prestashop, $this->store, new InMemoryEventStore(), $this->clientFactory, null, $this->settingsResolver))
+                    ->applyTrustedInvoice($invoice, $row, $now, $rowSettings);
                 if ($applied) {
                     $count++;
                 }
@@ -153,6 +175,27 @@ final class Reconciler
     }
 
     /**
+     * @param array<string, mixed>  $row
+     * @param array<string, string> $settings
+     */
+    private function resolveActiveMode(array $row, array $settings): string
+    {
+        if (array_key_exists('PAYMOS_MODE', $settings)) {
+            return EnvironmentGuard::normalize($settings['PAYMOS_MODE']);
+        }
+
+        if (method_exists($this->prestashop, 'shopMode')) {
+            $orderId = isset($row['id_order']) ? (int) $row['id_order'] : 0;
+            $order = $orderId > 0 ? $this->prestashop->getOrder($orderId) : array();
+            $idShop = isset($order['id_shop']) ? (int) $order['id_shop'] : 0;
+
+            return EnvironmentGuard::normalize($this->prestashop->shopMode($idShop > 0 ? $idShop : null));
+        }
+
+        return '';
+    }
+
+    /**
      * Fail-closed verification that the API invoice strictly matches the stored
      * snapshot on invoice_id, project_id, external_order_id, amount, currency,
      * and strict boolean is_test environment.
@@ -162,14 +205,8 @@ final class Reconciler
      */
     private function snapshotMatches(array $row, array $invoice): bool
     {
-        $environment = isset($row['environment']) && is_string($row['environment']) ? trim($row['environment']) : '';
-        if (!in_array($environment, array('sandbox', 'live'), true)) {
-            return false;
-        }
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])) {
-            return false;
-        }
-        if ($invoice['is_test'] !== ($environment === 'sandbox')) {
+        $environment = isset($row['environment']) ? $row['environment'] : null;
+        if (!array_key_exists('is_test', $invoice) || !EnvironmentGuard::matchesIsTest($invoice['is_test'], $environment)) {
             return false;
         }
 

@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace PaymosPrestaShop;
 
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoicePresentation;
 
 if (!defined('_PS_VERSION_')) {
@@ -415,6 +416,42 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         }
 
         return (bool) $order->hasBeenPaid();
+    }
+
+    /**
+     * Resolve the owning PrestaShop shop id for an order.
+     *
+     * @param int $orderId
+     */
+    public function orderShopId($orderId): int
+    {
+        $order = new \Order((int) $orderId);
+        if (!\Validate::isLoadedObject($order)) {
+            return 0;
+        }
+
+        return isset($order->id_shop) ? (int) $order->id_shop : 0;
+    }
+
+    /**
+     * Read the shop-scoped PAYMOS_MODE configuration value normalized to
+     * 'sandbox', 'live', or '' (fail closed).
+     *
+     * @param int|null $idShop
+     */
+    public function shopMode($idShop = null): string
+    {
+        $shopId = ($idShop !== null && (int) $idShop > 0) ? (int) $idShop : null;
+        if ($shopId !== null) {
+            $shopGroupId = class_exists('\\Shop') && method_exists('\\Shop', 'getGroupFromShop')
+                ? ((int) \Shop::getGroupFromShop($shopId) ?: null)
+                : null;
+            $raw = (string) \Configuration::get('PAYMOS_MODE', null, $shopGroupId, $shopId);
+        } else {
+            $raw = (string) \Configuration::get('PAYMOS_MODE');
+        }
+
+        return EnvironmentGuard::normalize($raw);
     }
 
     public function setOrderState($orderId, $orderStateId)

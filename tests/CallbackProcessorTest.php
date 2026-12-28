@@ -225,3 +225,169 @@ function test_prestashop_callback_answers_409_while_the_event_is_still_being_pro
     assertFalseValue($events->remember('evt_inflight', 604800), 'the retry must not release the lock the first delivery still holds.');
     assertSameValue(0, count($adapter->transitions), 'nothing may be applied while the event is in flight.');
 }
+
+function test_prestashop_callback_blocks_sandbox_paid_when_shop_switched_to_live()
+{
+    $store = new InMemoryInvoiceStore();
+    $store->save(prestashop_snapshot(array('environment' => 'sandbox')));
+    $adapter = new FakePrestaShopAdapter();
+    $events = new InMemoryEventStore();
+    $liveSettings = prestashop_settings(array('PAYMOS_MODE' => 'live'));
+
+    $processor = new CallbackProcessor($adapter, $store, $events, static function () {
+        throw new RuntimeException('reverse-verify client must not settle sandbox payment while shop is live.');
+    });
+
+    $body1 = json_encode(prestashop_invoice_event('evt_sbx_in_live_1', 'invoice.paid', 'paid'));
+    $res1 = $processor->handle($body1, prestashop_signed_header('whsec_sandbox', $body1, 1709000000), $liveSettings, 1709000000);
+
+    assertSameValue(200, $res1->statusCode(), 'environment mismatch must return non-5xx HTTP 200 to prevent retry storm.');
+    assertFalseValue($adapter->orderHasBeenPaid(42), 'sandbox invoice must never mark a live-mode order paid.');
+    assertSameValue(1, count($adapter->transitions), 'unpaid order transitions once to manual review.');
+    assertSameValue(9, $adapter->transitions[0]['id_order_state'], 'paid sandbox mismatch must route order to manual review.');
+    assertSameValue(1, count($adapter->notes), 'mismatch must add one manual-review note.');
+    assertContainsValue('sandbox', $adapter->notes[0]['note'], 'note names sandbox attempt environment.');
+    assertContainsValue('live', $adapter->notes[0]['note'], 'note names live active environment.');
+    assertSameValue('created', $store->findByExternalOrderId('ps_42_0')['status'], 'snapshot status must not become paid.');
+
+    // A second delivery with a distinct event id must not duplicate the review transition or note.
+    $body2 = json_encode(prestashop_invoice_event('evt_sbx_in_live_2', 'invoice.paid_over', 'paid_over'));
+    $res2 = $processor->handle($body2, prestashop_signed_header('whsec_sandbox', $body2, 1709000000), $liveSettings, 1709000000);
+    assertSameValue(200, $res2->statusCode(), 'repeated mismatch remains HTTP 200.');
+    assertSameValue(1, count($adapter->transitions), 'already-reviewed order must not add duplicate transitions.');
+    assertSameValue(1, count($adapter->notes), 'already-reviewed order must not duplicate mismatch note.');
+
+    // Non-paid sandbox event (cancelled) while shop is live must not mutate order state.
+    $storeNonPaid = new InMemoryInvoiceStore();
+    $storeNonPaid->save(prestashop_snapshot(array('environment' => 'sandbox')));
+    $adapterNonPaid = new FakePrestaShopAdapter();
+    $cancelBody = json_encode(prestashop_invoice_event('evt_sbx_cancel_live', 'invoice.cancelled', 'cancelled'));
+    $cancelRes = (new CallbackProcessor($adapterNonPaid, $storeNonPaid, new InMemoryEventStore()))
+        ->handle($cancelBody, prestashop_signed_header('whsec_sandbox', $cancelBody, 1709000000), $liveSettings, 1709000000);
+    assertSameValue(200, $cancelRes->statusCode(), 'non-paid cross-env event acknowledges cleanly.');
+    assertSameValue(0, count($adapterNonPaid->transitions), 'non-paid cross-env event must not mutate order state.');
+}
+
+function test_prestashop_callback_holds_live_paid_when_shop_switched_to_sandbox()
+{
+    $store = new InMemoryInvoiceStore();
+    $store->save(prestashop_snapshot(array(
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'paymos_invoice_id' => 'inv_live_1',
+    )));
+    $adapter = new FakePrestaShopAdapter();
+    $sandboxSettings = prestashop_settings(array('PAYMOS_MODE' => 'sandbox'));
+
+    $body = json_encode(prestashop_invoice_event('evt_live_in_sbx', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_1',
+            'project_id' => 'prj_live_123',
+            'is_test' => false,
+        ),
+    )));
+    $res = (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))
+        ->handle($body, prestashop_signed_header('whsec_live', $body, 1709000000), $sandboxSettings, 1709000000);
+
+    assertSameValue(200, $res->statusCode(), 'live-in-sandbox hold returns HTTP 200.');
+    assertFalseValue($adapter->orderHasBeenPaid(42), 'live payment must not auto-complete while shop is in sandbox.');
+    assertSameValue(1, count($adapter->transitions), 'live-in-sandbox holds order in manual review.');
+    assertSameValue(9, $adapter->transitions[0]['id_order_state'], 'order enters manual review state.');
+    assertSameValue(1, count($adapter->notes), 'manual-review note explains mismatch.');
+    assertContainsValue('live', $adapter->notes[0]['note'], 'note names live attempt.');
+    assertContainsValue('sandbox', $adapter->notes[0]['note'], 'note names sandbox active mode.');
+    assertSameValue('created', $store->findByExternalOrderId('ps_42_0')['status'], 'snapshot remains unsettled.');
+}
+
+function test_prestashop_callback_multishop_resolves_mode_from_order_shop()
+{
+    $shopASettings = prestashop_settings(array('PAYMOS_MODE' => 'live'));
+    $shopBSettings = prestashop_settings(array('PAYMOS_MODE' => 'sandbox'));
+
+    $store = new InMemoryInvoiceStore();
+    $store->save(prestashop_snapshot(array(
+        'id_order' => 101,
+        'external_order_id' => 'ps_101_0',
+        'paymos_invoice_id' => 'inv_shop_a',
+        'environment' => 'sandbox',
+    )));
+    $store->save(prestashop_snapshot(array(
+        'id_order' => 202,
+        'external_order_id' => 'ps_202_0',
+        'paymos_invoice_id' => 'inv_shop_b',
+        'environment' => 'sandbox',
+    )));
+
+    $adapter = new FakePrestaShopAdapter();
+    $adapter->orders[101] = prestashop_order(array('id_order' => 101, 'id_shop' => 1));
+    $adapter->orders[202] = prestashop_order(array('id_order' => 202, 'id_shop' => 2));
+
+    $resolvedShops = array();
+    $settingsResolver = static function ($idShop) use ($shopASettings, $shopBSettings, &$resolvedShops) {
+        $resolvedShops[] = (int) $idShop;
+
+        return ((int) $idShop === 1) ? $shopASettings : $shopBSettings;
+    };
+
+    list($clientB) = prestashop_reverse_verify_client(array(
+        'invoice_id' => 'inv_shop_b',
+        'order' => array('external_id' => 'ps_202_0', 'amount' => '100', 'currency' => 'USD'),
+    ));
+    $processor = new CallbackProcessor(
+        $adapter,
+        $store,
+        new InMemoryEventStore(),
+        static function () use ($clientB) {
+            return $clientB;
+        },
+        null,
+        $settingsResolver
+    );
+
+    // Webhook arrives at Shop B's URL (ambient PAYMOS_MODE=sandbox) for Shop A's order (id_shop=1, PAYMOS_MODE=live).
+    $bodyA = json_encode(prestashop_invoice_event('evt_shop_a', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_shop_a',
+            'order' => array('external_id' => 'ps_101_0'),
+        ),
+    )));
+    $resA = $processor->handle($bodyA, prestashop_signed_header('whsec_sandbox', $bodyA, 1709000000), $shopBSettings, 1709000000);
+
+    assertSameValue(200, $resA->statusCode(), 'Shop A mismatch returns HTTP 200.');
+    assertSameValue(array(1), $resolvedShops, 'CallbackProcessor resolved settings from Shop A (order.id_shop).');
+    assertFalseValue($adapter->orderHasBeenPaid(101), 'Shop A order must NOT be marked paid via Shop B ambient sandbox context.');
+    assertSameValue(9, $adapter->orders[101]['current_state'], 'Shop A order moved to manual review.');
+
+    // Meanwhile, Shop B's own order (id_shop=2, PAYMOS_MODE=sandbox) still settles normally in sandbox.
+    $bodyB = json_encode(prestashop_invoice_event('evt_shop_b', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_shop_b',
+            'order' => array('external_id' => 'ps_202_0'),
+        ),
+    )));
+    $resB = $processor->handle($bodyB, prestashop_signed_header('whsec_sandbox', $bodyB, 1709000000), $shopBSettings, 1709000000);
+    assertSameValue(200, $resB->statusCode(), 'Shop B matching sandbox order succeeds.');
+    assertTrueValue($adapter->orderHasBeenPaid(202), 'Shop B order settles in sandbox.');
+
+    $callbackSource = (string) file_get_contents(PAYMOS_PRESTASHOP_MODULE_DIR . 'controllers/front/callback.php');
+    assertContainsValue('paymosSettings((int) $idShop)', $callbackSource, 'callback.php wires order-shop settings resolver into CallbackProcessor.');
+}
+
+function test_prestashop_callback_rejects_null_and_missing_is_test()
+{
+    $store = new InMemoryInvoiceStore();
+    $store->save(prestashop_snapshot());
+
+    $payloadNull = prestashop_invoice_event('evt_null_test', 'invoice.paid', 'paid', array('data' => array('is_test' => null)));
+    $payloadMissing = prestashop_invoice_event('evt_missing_test', 'invoice.paid', 'paid');
+    unset($payloadMissing['data']['is_test']);
+
+    foreach (array('null' => $payloadNull, 'missing' => $payloadMissing) as $label => $payload) {
+        $adapter = new FakePrestaShopAdapter();
+        $body = json_encode($payload);
+        $res = (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))
+            ->handle($body, prestashop_signed_header('whsec_sandbox', $body, 1709000000), prestashop_settings(), 1709000000);
+        assertSameValue(400, $res->statusCode(), 'is_test ' . $label . ' must fail closed with HTTP 400.');
+        assertSameValue(0, count($adapter->transitions), 'is_test ' . $label . ' must not mutate order.');
+    }
+}
