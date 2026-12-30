@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.8.20] - 2026-12-30
+
+- fix(plugins): resolve PrestaShop 8/9 canConfigure tab names and unblock Python/Java/LearnPress autorelease
+
 ## [1.8.19] - 2026-12-30
 
 - fix(plugins,release): unblock WISECP autorelease, restore php-sdk PHP 7.4 compat, and fix MCP/Rust/PrestaShop/Magento2 CI

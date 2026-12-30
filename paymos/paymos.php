@@ -62,7 +62,7 @@ class Paymos extends PaymentModule
     {
         $this->name = 'paymos';
         $this->tab = 'payments_gateways';
-        $this->version = '1.8.19';
+        $this->version = '1.8.20';
         $this->author = 'Paymos';
         $this->need_instance = 0;
         // A fixed maximum: the Addons validator rejects 'compatible with whatever is
@@ -369,12 +369,18 @@ class Paymos extends PaymentModule
             }
         }
 
-        $access = Profile::getProfileAccess(
-            (int) $employee->id_profile,
-            (int) Tab::getIdFromClassName('AdminModules')
-        );
+        foreach (array('AdminModules', 'AdminModulesSf', 'AdminModulesManage') as $tabClass) {
+            $tabId = (int) Tab::getIdFromClassName($tabClass);
+            if ($tabId <= 0) {
+                continue;
+            }
+            $access = Profile::getProfileAccess((int) $employee->id_profile, $tabId);
+            if (!empty($access['edit']) || !empty($access['configure'])) {
+                return true;
+            }
+        }
 
-        return !empty($access['edit']) || !empty($access['configure']);
+        return false;
     }
 
     /**

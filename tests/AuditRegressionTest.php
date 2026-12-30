@@ -435,6 +435,16 @@ function test_audit_04_admin_connect_disconnect_and_settings_enforce_post_rbac_c
     assertFalseValue($module->canConfigure(), 'Module configure permission denial must block configure.');
     Module::$permissionConfigure = null;
 
+    // PrestaShop 8/9 replaces legacy AdminModules tab with AdminModulesSf / AdminModulesManage.
+    $savedTabs = Tab::$idsByClass;
+    Tab::$idsByClass = array('AdminOrders' => 1, 'AdminModulesSf' => 12, 'AdminModulesManage' => 13);
+    Profile::$accessByTab[12] = array('view' => '1', 'edit' => '0');
+    Profile::$accessByTab[13] = array('view' => '1', 'edit' => '0');
+    assertFalseValue($module->canConfigure(), 'PS 8/9 employee without AdminModulesSf/Manage edit cannot configure.');
+    Profile::$accessByTab[12] = array('view' => '1', 'edit' => '1');
+    assertTrueValue($module->canConfigure(), 'PS 8/9 employee with AdminModulesSf edit can configure even without legacy AdminModules tab.');
+    Tab::$idsByClass = $savedTabs;
+
     // Settings update (submitPaymos) rejects GET / missing CSRF and never writes PAYMOS_MODE.
     $_SERVER['REQUEST_METHOD'] = 'GET';
     Tools::$values = array('submitPaymos' => '1', 'PAYMOS_MODE' => 'live', 'paymos_csrf' => 'admin-csrf-AdminModules');
