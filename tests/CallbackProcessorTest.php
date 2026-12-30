@@ -140,27 +140,53 @@ function test_prestashop_callback_is_idempotent_for_duplicate_events()
 
 function test_prestashop_callback_holds_amount_mismatch_for_manual_review()
 {
-    // Order total changed to 150 after the 100 invoice was created. The paid
-    // webhook must NOT mark it paid; it lands in manual review.
+    // D8-07: Order total changed to 150 after the 100 invoice was created. The paid
+    // webhook must NOT mark it paid; it lands in manual review, commits dedup with
+    // HTTP 200 (preventing a 400 retry storm), keeps the snapshot unfinalized, and
+    // stays idempotent on repeat deliveries until the merchant corrects the order.
     $store = new InMemoryInvoiceStore();
     $store->save(prestashop_snapshot(array('amount' => '100.00')));
     $adapter = new FakePrestaShopAdapter();
     $adapter->orders[42] = prestashop_order(array('total' => '150.00'));
+    $events = new InMemoryEventStore();
     $body = json_encode(prestashop_invoice_event('evt_mismatch', 'invoice.paid', 'paid'));
     $signature = prestashop_signed_header('whsec_sandbox', $body, 1709000000);
 
-    $processor = new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () {
+    $processor = new CallbackProcessor($adapter, $store, $events, static function () {
         return prestashop_reverse_verify_client()[0];
     });
     $result = $processor->handle($body, $signature, prestashop_settings(), 1709000000);
 
-    assertSameValue(400, $result->statusCode(), 'An unapplied payment remains retryable after manual review.');
+    assertSameValue(200, $result->statusCode(), 'D8-07: amount mismatch must return HTTP 200 and commit dedup instead of 400 retry loop.');
+    assertFalseValue($adapter->orderHasBeenPaid(42), 'amount mismatch must never mark the order paid.');
+    assertSameValue(1, count($adapter->transitions), 'amount mismatch transitions once to manual review.');
     assertSameValue(9, $adapter->transitions[0]['id_order_state'], 'amount mismatch must move the order to manual review, not paid.');
     assertSameValue(1, count($adapter->notes), 'a mismatch note must be left for the merchant.');
     assertContainsValue('order amount changed', $adapter->notes[0]['note'], 'the note must explain the mismatch.');
-    assertSameValue('created', $store->findByExternalOrderId('ps_42_0')['status'], 'Manual review must not finalize an unapplied snapshot.');
+    assertSameValue('created', $store->findByExternalOrderId('ps_42_0')['status'], 'Manual review must not finalize an unapplied snapshot as paid.');
+
+    // Re-delivering the same event_id is deduplicated cleanly.
+    $dup = $processor->handle($body, $signature, prestashop_settings(), 1709000000);
+    assertSameValue(200, $dup->statusCode(), 'Duplicate mismatch webhook returns HTTP 200.');
+    assertTrueValue($dup->isDuplicate(), 'Committed mismatch event is deduplicated.');
+
+    // A second distinct paid event while still mismatched must not duplicate notes or state transitions.
+    $body2 = json_encode(prestashop_invoice_event('evt_mismatch_2', 'invoice.paid_over', 'paid_over'));
+    $sig2 = prestashop_signed_header('whsec_sandbox', $body2, 1709000000);
+    $processor2 = new CallbackProcessor($adapter, $store, $events, static function () {
+        return prestashop_reverse_verify_client(array('status' => 'paid_over'))[0];
+    });
+    $res2 = $processor2->handle($body2, $sig2, prestashop_settings(), 1709000000);
+    assertSameValue(200, $res2->statusCode(), 'Repeated distinct mismatch webhook returns HTTP 200.');
+    assertSameValue(1, count($adapter->transitions), 'Already-in-review order must not repeat manual_review transition.');
+    assertSameValue(1, count($adapter->notes), 'Already-in-review order must not duplicate mismatch note.');
+    assertSameValue('created', $store->findByExternalOrderId('ps_42_0')['status'], 'Snapshot remains unfinalized while unpaid.');
+
+    // Once the merchant corrects the order total, recovery (new event or reconciler) completes cleanly.
     $adapter->orders[42]['total'] = '100.00';
-    assertSameValue(200, $processor->handle($body, $signature, prestashop_settings(), 1709000000)->statusCode(), 'Corrected native order recovers the same event.');
+    $body3 = json_encode(prestashop_invoice_event('evt_mismatch_recovered', 'invoice.paid', 'paid'));
+    $sig3 = prestashop_signed_header('whsec_sandbox', $body3, 1709000000);
+    assertSameValue(200, $processor->handle($body3, $sig3, prestashop_settings(), 1709000000)->statusCode(), 'Corrected native order recovers cleanly.');
     assertSameValue('paid', $store->findByExternalOrderId('ps_42_0')['status'], 'Recovered payment finalizes the snapshot.');
     assertSameValue(5, $adapter->orders[42]['current_state'], 'Recovery reaches the paid state.');
 }
@@ -389,5 +415,226 @@ function test_prestashop_callback_rejects_null_and_missing_is_test()
             ->handle($body, prestashop_signed_header('whsec_sandbox', $body, 1709000000), prestashop_settings(), 1709000000);
         assertSameValue(400, $res->statusCode(), 'is_test ' . $label . ' must fail closed with HTTP 400.');
         assertSameValue(0, count($adapter->transitions), 'is_test ' . $label . ' must not mutate order.');
+    }
+}
+
+function test_prestashop_callback_ignores_foreign_refund_with_200_and_commits_dedup()
+{
+    $db = new PrestaShopRefundTestDb();
+    $refundStore = new PaymosPrestaShop\RefundIntentStore($db);
+    $native = new PaymosPrestaShop\RefundNativePlatform($refundStore);
+    $apiCalls = 0;
+    $refundAdapter = new PaymosPrestaShop\RefundAdapter(
+        $refundStore,
+        $native,
+        static function () {
+            return array('project_id' => 'prj_123', 'capabilities' => array('invoice_refunds_v1'), 'refund_contract_version' => 1);
+        },
+        static function () use (&$apiCalls) {
+            $apiCalls++;
+            throw new RuntimeException('Foreign refund must never call Paymos API.');
+        }
+    );
+
+    $events = new InMemoryEventStore();
+    $adapter = new FakePrestaShopAdapter();
+    $processor = new CallbackProcessor($adapter, new InMemoryInvoiceStore(), $events, null, $refundAdapter);
+
+    $body = json_encode(array(
+        'event_id' => 'evt_foreign_refund_ps_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1709000000,
+        'data' => array(
+            'withdrawal_id' => 'wdr_foreign_ps_1',
+            'invoice_id' => 'inv_other_store_999',
+            'project_id' => 'prj_123',
+            'mode' => 'full',
+            'external_order_id' => 'woo_999_0',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    $sig = prestashop_signed_header('whsec_sandbox', $body, 1709000000);
+
+    $first = $processor->handle($body, $sig, prestashop_settings(), 1709000000);
+    assertSameValue(200, $first->statusCode(), 'R8-A4-04: foreign refund webhook returns HTTP 200.');
+    assertFalseValue($first->isDuplicate(), 'First foreign refund delivery is not a duplicate.');
+    assertSameValue(0, $apiCalls, 'Foreign refund performs zero outbound API calls.');
+    assertSameValue(array(), $db->tables['unbound'] ?? array(), 'Foreign refund records no unbound row.');
+
+    $second = $processor->handle($body, $sig, prestashop_settings(), 1709000000);
+    assertSameValue(200, $second->statusCode(), 'Redelivered foreign refund returns HTTP 200.');
+    assertTrueValue($second->isDuplicate(), 'Foreign refund commits dedup to stop retries.');
+    assertSameValue(0, $apiCalls, 'Redelivered foreign refund performs zero outbound API calls.');
+
+    // Duplicate local mapping still fails closed with HTTP 400 and does NOT commit dedup.
+    $db->tables['invoice'] = array(
+        array('id_order' => 42, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_ambig_ps'),
+        array('id_order' => 43, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_ambig_ps'),
+    );
+    $dupBody = json_encode(array(
+        'event_id' => 'evt_ambig_refund_ps_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1709000000,
+        'data' => array(
+            'withdrawal_id' => 'wdr_ambig_ps_1',
+            'invoice_id' => 'inv_ambig_ps',
+            'project_id' => 'prj_123',
+            'mode' => 'full',
+            'external_order_id' => 'ambig_ext_1',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    ));
+    $dupSig = prestashop_signed_header('whsec_sandbox', $dupBody, 1709000000);
+    $ambigFirst = $processor->handle($dupBody, $dupSig, prestashop_settings(), 1709000000);
+    $ambigSecond = $processor->handle($dupBody, $dupSig, prestashop_settings(), 1709000000);
+    assertSameValue(400, $ambigFirst->statusCode(), 'Ambiguous local mapping returns HTTP 400.');
+    assertSameValue(400, $ambigSecond->statusCode(), 'Rejected ambiguous mapping does not commit dedup.');
+    assertSameValue(0, $apiCalls, 'Ambiguous local mapping performs zero API calls.');
+}
+
+function test_prestashop_callback_terminal_order_guard_blocks_confirming_then_paid_end_to_end()
+{
+    foreach (array('cancelled' => 6, 'failed' => 8, 'refunded' => 7) as $label => $terminalStateId) {
+        $store = new InMemoryInvoiceStore();
+        $store->save(prestashop_snapshot(array('status' => 'created')));
+        $adapter = new FakePrestaShopAdapter();
+        $adapter->orders[42] = prestashop_order(array('current_state' => $terminalStateId));
+        $events = new InMemoryEventStore();
+
+        $processor = new CallbackProcessor($adapter, $store, $events, static function () {
+            return prestashop_reverse_verify_client()[0];
+        });
+
+        // 1. confirming arrives while order is terminal -> must NOT reopen to confirming (2).
+        $confBody = json_encode(prestashop_invoice_event('evt_term_conf_' . $label, 'invoice.confirming', 'confirming'));
+        $confRes = $processor->handle($confBody, prestashop_signed_header('whsec_sandbox', $confBody, 1709000000), prestashop_settings(), 1709000000);
+        assertSameValue(200, $confRes->statusCode(), $label . ': confirming returns HTTP 200.');
+        assertSameValue(0, count($adapter->transitions), $label . ': confirming must not transition terminal order.');
+        assertSameValue($terminalStateId, $adapter->orders[42]['current_state'], $label . ': order remains in terminal state after confirming.');
+        assertSameValue(0, count($adapter->notes), $label . ': confirming writes no note.');
+
+        // 2. paid arrives next -> must NOT mark paid, preserves terminal state, records 1 note, commits dedup with HTTP 200.
+        $paidBody = json_encode(prestashop_invoice_event('evt_term_paid_' . $label, 'invoice.paid', 'paid'));
+        $paidSig = prestashop_signed_header('whsec_sandbox', $paidBody, 1709000000);
+        $paidRes = $processor->handle($paidBody, $paidSig, prestashop_settings(), 1709000000);
+        assertSameValue(200, $paidRes->statusCode(), $label . ': paid on terminal order returns HTTP 200.');
+        assertFalseValue($adapter->orderHasBeenPaid(42), $label . ': paid must never mark terminal order paid.');
+        assertSameValue(0, count($adapter->transitions), $label . ': paid must not change terminal state.');
+        assertSameValue($terminalStateId, $adapter->orders[42]['current_state'], $label . ': terminal state preserved after paid.');
+        assertSameValue(1, count($adapter->notes), $label . ': exactly one private manual-review note written.');
+        assertContainsValue('inv_123', $adapter->notes[0]['note'], $label . ': note mentions invoice.');
+        assertTrueValue($store->findByExternalOrderId('ps_42_0')['status'] !== 'paid', $label . ': snapshot must not finalize as paid.');
+
+        // 3. Same event_id redelivery is deduplicated.
+        $paidDup = $processor->handle($paidBody, $paidSig, prestashop_settings(), 1709000000);
+        assertSameValue(200, $paidDup->statusCode(), $label . ': redelivered paid returns HTTP 200.');
+        assertTrueValue($paidDup->isDuplicate(), $label . ': dedup committed for blocked terminal paid event.');
+        assertSameValue(1, count($adapter->notes), $label . ': redelivery does not duplicate note.');
+
+        // 4. Distinct paid_over event for same invoice does not duplicate the manual-review note.
+        $processorPaidOver = new CallbackProcessor($adapter, $store, $events, static function () {
+            return prestashop_reverse_verify_client(array('status' => 'paid_over'))[0];
+        });
+        $overBody = json_encode(prestashop_invoice_event('evt_term_paid_over_' . $label, 'invoice.paid_over', 'paid_over'));
+        $overRes = $processorPaidOver->handle($overBody, prestashop_signed_header('whsec_sandbox', $overBody, 1709000000), prestashop_settings(), 1709000000);
+        assertSameValue(200, $overRes->statusCode(), $label . ': distinct paid_over returns HTTP 200.');
+        assertSameValue(0, count($adapter->transitions), $label . ': distinct paid_over adds no transition.');
+        assertSameValue(1, count($adapter->notes), $label . ': distinct paid_over deduplicates manual-review note.');
+    }
+}
+
+function test_prestashop_callback_env_mismatch_preserves_terminal_non_paid_states_with_idempotent_note()
+{
+    foreach (array('cancelled' => 6, 'failed' => 8, 'refunded' => 7) as $label => $terminalStateId) {
+        // Direction 1: sandbox webhook arriving while shop is in live mode
+        $store = new InMemoryInvoiceStore();
+        $store->save(prestashop_snapshot(array('environment' => 'sandbox', 'status' => 'created')));
+        $adapter = new FakePrestaShopAdapter();
+        $adapter->orders[42] = prestashop_order(array('current_state' => $terminalStateId));
+        $events = new InMemoryEventStore();
+        $liveSettings = prestashop_settings(array('PAYMOS_MODE' => 'live'));
+
+        $processor = new CallbackProcessor($adapter, $store, $events, static function () {
+            throw new RuntimeException('reverse-verify client must not run on environment mismatch.');
+        });
+
+        $paidBody = json_encode(prestashop_invoice_event('evt_r9_env_term_paid_' . $label, 'invoice.paid', 'paid'));
+        $paidSig = prestashop_signed_header('whsec_sandbox', $paidBody, 1709000000);
+        $paidRes = $processor->handle($paidBody, $paidSig, $liveSettings, 1709000000);
+
+        assertSameValue(200, $paidRes->statusCode(), $label . ': env mismatch on terminal order returns HTTP 200.');
+        assertFalseValue($adapter->orderHasBeenPaid(42), $label . ': env mismatch must never mark terminal order paid.');
+        assertSameValue(0, count($adapter->transitions), $label . ': R9-A6-09 env mismatch must NEVER call setOrderState() on terminal order.');
+        assertSameValue($terminalStateId, $adapter->orders[42]['current_state'], $label . ': terminal state must be preserved (never moved to manual_review).');
+        assertSameValue(1, count($adapter->notes), $label . ': exactly one private mismatch note recorded.');
+        assertContainsValue('inv_123', $adapter->notes[0]['note'], $label . ': note mentions invoice id.');
+        assertContainsValue('sandbox', $adapter->notes[0]['note'], $label . ': note mentions attempt environment.');
+        assertContainsValue('live', $adapter->notes[0]['note'], $label . ': note mentions active environment.');
+        assertSameValue('created', $store->findByExternalOrderId('ps_42_0')['status'], $label . ': snapshot remains unsettled.');
+
+        // Same event_id redelivery is deduplicated cleanly
+        $dupRes = $processor->handle($paidBody, $paidSig, $liveSettings, 1709000000);
+        assertSameValue(200, $dupRes->statusCode(), $label . ': redelivered env mismatch returns HTTP 200.');
+        assertTrueValue($dupRes->isDuplicate(), $label . ': env mismatch event commits dedup.');
+        assertSameValue(0, count($adapter->transitions), $label . ': redelivery performs no transition.');
+        assertSameValue(1, count($adapter->notes), $label . ': redelivery writes no duplicate note.');
+
+        // Distinct paid_over event for same invoice must remain idempotent via hasOrderNote()
+        $overBody = json_encode(prestashop_invoice_event('evt_r9_env_term_over_' . $label, 'invoice.paid_over', 'paid_over'));
+        $overSig = prestashop_signed_header('whsec_sandbox', $overBody, 1709000000);
+        $overRes = $processor->handle($overBody, $overSig, $liveSettings, 1709000000);
+        assertSameValue(200, $overRes->statusCode(), $label . ': distinct paid_over env mismatch returns HTTP 200.');
+        assertSameValue(0, count($adapter->transitions), $label . ': distinct paid_over performs no transition.');
+        assertSameValue($terminalStateId, $adapter->orders[42]['current_state'], $label . ': terminal state remains intact after paid_over.');
+        assertSameValue(1, count($adapter->notes), $label . ': distinct paid_over does not duplicate mismatch note.');
+
+        // Direction 2: live webhook arriving while shop is in sandbox mode
+        $storeLive = new InMemoryInvoiceStore();
+        $storeLive->save(prestashop_snapshot(array(
+            'environment' => 'live',
+            'project_id' => 'prj_live_123',
+            'paymos_invoice_id' => 'inv_live_term_' . $label,
+            'status' => 'created',
+        )));
+        $adapterLive = new FakePrestaShopAdapter();
+        $adapterLive->orders[42] = prestashop_order(array('current_state' => $terminalStateId));
+        $sandboxSettings = prestashop_settings(array('PAYMOS_MODE' => 'sandbox'));
+
+        $liveBody = json_encode(prestashop_invoice_event('evt_r9_live_in_sbx_term_' . $label, 'invoice.paid', 'paid', array(
+            'data' => array(
+                'invoice_id' => 'inv_live_term_' . $label,
+                'project_id' => 'prj_live_123',
+                'is_test' => false,
+            ),
+        )));
+        $liveRes = (new CallbackProcessor($adapterLive, $storeLive, new InMemoryEventStore()))
+            ->handle($liveBody, prestashop_signed_header('whsec_live', $liveBody, 1709000000), $sandboxSettings, 1709000000);
+
+        assertSameValue(200, $liveRes->statusCode(), $label . ': live-in-sandbox env mismatch on terminal order returns HTTP 200.');
+        assertSameValue(0, count($adapterLive->transitions), $label . ': live-in-sandbox must never call setOrderState() on terminal order.');
+        assertSameValue($terminalStateId, $adapterLive->orders[42]['current_state'], $label . ': live-in-sandbox preserves terminal state.');
+        assertSameValue(1, count($adapterLive->notes), $label . ': live-in-sandbox writes one private mismatch note.');
+    }
+
+    // Non-terminal states (0 and pending=1) still route to manual_review (9) on env mismatch
+    foreach (array('zero' => 0, 'pending' => 1) as $label => $nonTerminalStateId) {
+        $store = new InMemoryInvoiceStore();
+        $store->save(prestashop_snapshot(array('environment' => 'sandbox', 'status' => 'created')));
+        $adapter = new FakePrestaShopAdapter();
+        $adapter->orders[42] = prestashop_order(array('current_state' => $nonTerminalStateId));
+        $liveSettings = prestashop_settings(array('PAYMOS_MODE' => 'live'));
+
+        $body = json_encode(prestashop_invoice_event('evt_r9_env_nonterm_' . $label, 'invoice.paid', 'paid'));
+        $res = (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))
+            ->handle($body, prestashop_signed_header('whsec_sandbox', $body, 1709000000), $liveSettings, 1709000000);
+
+        assertSameValue(200, $res->statusCode(), $label . ': non-terminal env mismatch returns HTTP 200.');
+        assertSameValue(1, count($adapter->transitions), $label . ': non-terminal order transitions to manual_review.');
+        assertSameValue(9, $adapter->orders[42]['current_state'], $label . ': non-terminal order moves to manual_review state.');
+        assertSameValue(1, count($adapter->notes), $label . ': non-terminal order gets one mismatch note.');
     }
 }

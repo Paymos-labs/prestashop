@@ -380,7 +380,13 @@ final class CallbackProcessor
             $this->prestashop->assertOrderLockOwned();
         }
         $applied = (new OrderMapper($this->prestashop))->apply($event, $row);
-        $this->invoiceStore->updateStatus($event->invoiceId(), $event->status());
+        $action = StatusMapper::invoiceAction($event->type(), $event->status());
+        $shouldUpdateStatus = $applied
+            || $action !== StatusMapper::ACTION_PAYMENT_COMPLETE
+            || $this->prestashop->orderHasBeenPaid((int) $row['id_order']);
+        if ($shouldUpdateStatus) {
+            $this->invoiceStore->updateStatus($event->invoiceId(), $event->status());
+        }
 
         return $applied;
     }
@@ -500,10 +506,29 @@ final class CallbackProcessor
 
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !$this->prestashop->orderHasBeenPaid($orderId)) {
             $order = $this->prestashop->getOrder($orderId);
+            if (count($order) === 0) {
+                return false;
+            }
+
+            if ($this->isInTerminalNonPaidState($order)) {
+                $marker = '[paymos-env-mismatch-terminal:' . $invoiceId . ']';
+                $note = EnvironmentGuard::mismatchNote($invoiceId, $environment, $activeMode)
+                    . ' Order remains in terminal non-paid state #' . (int) $order['current_state']
+                    . '. ' . $marker;
+                if (!$this->prestashop->hasOrderNote($orderId, $marker)) {
+                    if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
+                        $this->prestashop->assertOrderLockOwned();
+                    }
+                    $this->prestashop->addOrderNote($orderId, $note);
+                }
+
+                return false;
+            }
+
             $reviewStateId = $this->prestashop->orderStateId('manual_review');
             $alreadyInReview = isset($order['current_state']) && (int) $order['current_state'] === (int) $reviewStateId;
 
-            if (count($order) > 0 && !$alreadyInReview) {
+            if (!$alreadyInReview) {
                 if (method_exists($this->prestashop, 'assertOrderLockOwned')) {
                     $this->prestashop->assertOrderLockOwned();
                 }
@@ -512,6 +537,31 @@ final class CallbackProcessor
                     $orderId,
                     EnvironmentGuard::mismatchNote($invoiceId, $environment, $activeMode)
                 );
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     */
+    private function isInTerminalNonPaidState(array $order): bool
+    {
+        $currentState = isset($order['current_state']) ? (int) $order['current_state'] : 0;
+        if ($currentState <= 0) {
+            return false;
+        }
+
+        $pendingStateId = (int) $this->prestashop->orderStateId('pending');
+        if ($currentState === $pendingStateId) {
+            return false;
+        }
+
+        foreach (array('cancelled', 'failed', 'refunded') as $key) {
+            $stateId = (int) $this->prestashop->orderStateId($key);
+            if ($stateId > 0 && $stateId !== $pendingStateId && $currentState === $stateId) {
+                return true;
             }
         }
 

@@ -45,6 +45,7 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         'paid' => 'PS_OS_PAYMENT',
         'failed' => 'PS_OS_ERROR',
         'cancelled' => 'PS_OS_CANCELED',
+        'refunded' => 'PS_OS_REFUND',
     );
 
     /** Paymos-owned state keys stored globally across multi-shop installations. */
@@ -531,7 +532,7 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
             return $this->readStateConfig('PAYMOS_OS_PENDING');
         }
 
-        return $stateId;
+        return 0;
     }
 
     public function addOrderNote($orderId, $note)
@@ -554,6 +555,51 @@ final class PrestaShopAdapter implements PrestaShopAdapterInterface
         if (!$message->add()) {
             throw new \RuntimeException('PrestaShop order note could not be saved.');
         }
+    }
+
+    public function hasOrderNote($orderId, $needle)
+    {
+        $orderId = (int) $orderId;
+        $needle = (string) $needle;
+        if ($orderId <= 0 || $needle === '') {
+            return false;
+        }
+
+        $db = $this->db();
+        if (!is_object($db)) {
+            return false;
+        }
+
+        $prefix = defined('_DB_PREFIX_') ? (string) _DB_PREFIX_ : '';
+        if (method_exists($db, 'executeS')) {
+            $rows = $db->executeS(
+                'SELECT `message` FROM `' . $prefix . 'message` WHERE `id_order` = ' . $orderId . ' AND `private` = 1',
+                true,
+                false
+            );
+            if (is_array($rows)) {
+                foreach ($rows as $row) {
+                    if (is_array($row) && isset($row['message']) && strpos((string) $row['message'], $needle) !== false) {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        if (method_exists($db, 'getValue')) {
+            $escaped = $this->escapeLockName($db, $needle);
+            $found = $db->getValue(
+                'SELECT 1 FROM `' . $prefix . 'message` WHERE `id_order` = ' . $orderId
+                . " AND `private` = 1 AND INSTR(`message`, '" . $escaped . "') > 0 LIMIT 1",
+                false
+            );
+
+            return (string) $found === '1';
+        }
+
+        return false;
     }
 
     public function log($message, array $context = array())

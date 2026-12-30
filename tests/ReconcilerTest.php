@@ -194,3 +194,54 @@ function test_prestashop_reconciler_enforces_order_shop_mode_in_multishop()
     assertFalseValue($adapter->orderHasBeenPaid(101), 'Shop 1 order must not become paid.');
     assertSameValue(9, $adapter->orders[101]['current_state'], 'Shop 1 order moved to manual review.');
 }
+
+function test_prestashop_reconciler_amount_mismatch_is_idempotent_and_recovers_after_total_fix()
+{
+    $store = new InMemoryInvoiceStore();
+    $store->save(prestashop_snapshot(array(
+        'amount' => '100.00',
+        'created_at' => date('Y-m-d H:i:s', 1708990000),
+    )));
+    $adapter = new FakePrestaShopAdapter();
+    $adapter->orders[42] = prestashop_order(array('total' => '150.00'));
+
+    $invoicePayload = json_encode(array(
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => array(
+            'external_id' => 'ps_42_0',
+            'amount' => '100',
+            'currency' => 'USD',
+        ),
+    ));
+    $transport = new MockTransport(array(
+        new HttpResponse(200, $invoicePayload, array()),
+        new HttpResponse(200, $invoicePayload, array()),
+        new HttpResponse(200, $invoicePayload, array()),
+    ));
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), $transport);
+    $reconciler = new Reconciler($store, $adapter, static function () use ($client) {
+        return $client;
+    });
+
+    // Tick 1: enters manual review once, snapshot remains unfinalized ('created').
+    assertSameValue(0, $reconciler->run(prestashop_settings(), 1709000000), 'Mismatched order is not counted as settled.');
+    assertSameValue(1, count($adapter->transitions), 'First tick transitions once to manual review.');
+    assertSameValue(9, $adapter->orders[42]['current_state'], 'Order enters manual review.');
+    assertSameValue(1, count($adapter->notes), 'First tick adds one mismatch note.');
+    assertSameValue('created', $store->findByOrderId(42)['status'], 'Snapshot must stay unfinalized while unpaid.');
+
+    // Tick 2: still mismatched -> idempotent (no duplicate note or transition).
+    assertSameValue(0, $reconciler->run(prestashop_settings(), 1709000600), 'Second tick keeps count at 0.');
+    assertSameValue(1, count($adapter->transitions), 'D8-07: Second tick does not repeat manual_review transition.');
+    assertSameValue(1, count($adapter->notes), 'D8-07: Second tick does not duplicate mismatch note.');
+    assertSameValue('created', $store->findByOrderId(42)['status'], 'Snapshot stays unfinalized.');
+
+    // Tick 3: after merchant restores order total, reconciler settles the order cleanly.
+    $adapter->orders[42]['total'] = '100.00';
+    assertSameValue(1, $reconciler->run(prestashop_settings(), 1709001200), 'Third tick settles order once total matches.');
+    assertTrueValue($adapter->orderHasBeenPaid(42), 'Order is now paid.');
+    assertSameValue('paid', $store->findByOrderId(42)['status'], 'Snapshot finalizes to paid.');
+}

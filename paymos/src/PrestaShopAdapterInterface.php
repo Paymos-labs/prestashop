@@ -48,8 +48,9 @@ interface PrestaShopAdapterInterface
 
     /**
      * Configured order-state id for a logical Paymos action key
-     * (pending|confirming|paid|failed|cancelled|manual_review). Falls back to a
-     * sane PrestaShop core state when unset.
+     * (pending|confirming|paid|failed|cancelled|refunded|manual_review). Falls
+     * back to a sane PrestaShop core state when unset, except optional terminal
+     * states like refunded which return 0 when unconfigured.
      */
     public function orderStateId($actionKey);
 
@@ -57,6 +58,16 @@ interface PrestaShopAdapterInterface
      * Append a private note on the order (manual-review / mismatch trail).
      */
     public function addOrderNote($orderId, $note);
+
+    /**
+     * Whether a private note containing the given substring already exists on
+     * the order (used to keep manual-review notes idempotent across retries).
+     *
+     * @param int    $orderId
+     * @param string $needle
+     * @return bool
+     */
+    public function hasOrderNote($orderId, $needle);
 
     public function log($message, array $context = array());
 }

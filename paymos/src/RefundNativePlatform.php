@@ -104,14 +104,26 @@ final class RefundNativePlatform
         }
     }
 
-    public function invoiceMapping(string $invoiceId): array
+    public function findInvoiceMapping(string $invoiceId): ?array
     {
         $rows = $this->store->database()->getRows('SELECT * FROM `' . Migrations::table('paymos_invoice')
             . '` WHERE `paymos_invoice_id` = ' . $this->store->quote($invoiceId));
-        if (count($rows) !== 1 || (int) $rows[0]['id_order'] <= 0) {
+        if (count($rows) === 0) {
+            return null;
+        }
+        if (count($rows) > 1 || (int) ($rows[0]['id_order'] ?? 0) <= 0) {
             throw new \RuntimeException('refund_invoice_mapping_ambiguous');
         }
         return $rows[0];
+    }
+
+    public function invoiceMapping(string $invoiceId): array
+    {
+        $row = $this->findInvoiceMapping($invoiceId);
+        if ($row === null) {
+            throw new \RuntimeException('refund_invoice_mapping_ambiguous');
+        }
+        return $row;
     }
 
     public function orderShopId(int $orderId): int

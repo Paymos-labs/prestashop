@@ -230,6 +230,7 @@ final class FakePrestaShopAdapter implements PaymosPrestaShop\PrestaShopAdapterI
         'paid' => 5,
         'failed' => 8,
         'cancelled' => 6,
+        'refunded' => 7,
         'manual_review' => 9,
     );
 
@@ -279,7 +280,7 @@ final class FakePrestaShopAdapter implements PaymosPrestaShop\PrestaShopAdapterI
 
     public function orderStateId($actionKey)
     {
-        return isset($this->stateIds[$actionKey]) ? (int) $this->stateIds[$actionKey] : 1;
+        return isset($this->stateIds[$actionKey]) ? (int) $this->stateIds[$actionKey] : 0;
     }
 
     public function addOrderNote($orderId, $note)
@@ -288,6 +289,22 @@ final class FakePrestaShopAdapter implements PaymosPrestaShop\PrestaShopAdapterI
             'id_order' => (int) $orderId,
             'note' => (string) $note,
         );
+    }
+
+    public function hasOrderNote($orderId, $needle)
+    {
+        $orderId = (int) $orderId;
+        $needle = (string) $needle;
+        if ($orderId <= 0 || $needle === '') {
+            return false;
+        }
+        foreach ($this->notes as $entry) {
+            if ((int) $entry['id_order'] === $orderId && strpos((string) $entry['note'], $needle) !== false) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function log($message, array $context = array())

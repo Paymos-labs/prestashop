@@ -1009,14 +1009,10 @@ function test_audit_14_reconciler_fail_closed_order_mapper_no_fallback_callback_
         $a = new FakePrestaShopAdapter();
         $a->orders[42][$missingField] = '';
         $event = new WebhookEvent(prestashop_invoice_event('evt_nofb', 'invoice.paid', 'paid'));
-        $threw = false;
-        try {
-            (new OrderMapper($a))->apply($event, prestashop_snapshot());
-        } catch (RuntimeException $e) {
-            $threw = strpos($e->getMessage(), 'manual review') !== false;
-        }
-        assertTrueValue($threw, 'OrderMapper must fail safe to manual review when order ' . $missingField . ' is empty.');
+        $paid = (new OrderMapper($a))->apply($event, prestashop_snapshot());
+        assertFalseValue($paid, 'OrderMapper must return false and fail safe to manual review when order ' . $missingField . ' is empty.');
         assertSameValue(9, $a->transitions[0]['id_order_state'], 'Order moved to manual review when ' . $missingField . ' is empty.');
+        assertSameValue(1, count($a->notes), 'Manual review note recorded once when ' . $missingField . ' is empty.');
     }
 
     // 4. CallbackProcessor: paid_late fails if reverse verification fails (no note added).

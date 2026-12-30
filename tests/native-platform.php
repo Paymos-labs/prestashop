@@ -46,8 +46,14 @@ if (isset($context->cookie) && is_object($context->cookie)) {
     if (isset($context->employee->session_token)) {
         $context->cookie->session_token = $context->employee->session_token;
     }
+    if (class_exists('EmployeeSession') && method_exists($context->cookie, 'registerSession')) {
+        $context->cookie->registerSession(new EmployeeSession());
+    }
 }
 Configuration::updateValue('PS_COOKIE_CHECKIP', 0);
+if (class_exists('Cache')) {
+    Cache::clean('isLoggedBack*');
+}
 $context->currency = Currency::getDefaultCurrency();
 // Follow the platform's own bin/console bootstrap. Module::install updates
 // translation tables through SymfonyContainer; config.inc.php alone has no
@@ -57,6 +63,45 @@ $kernel = class_exists('AdminKernel') ? new AdminKernel('prod', false) : new App
 $kernel->boot();
 check_native(\PrestaShop\PrestaShop\Adapter\SymfonyContainer::getInstance() === $kernel->getContainer(),
     'Native module services use the booted platform kernel container');
+// PrestaShop 9 evaluates Employee::isLoggedBack() via Symfony Security /
+// SessionEmployeeProvider instead of the legacy EmployeeSession cookie.
+$container = \PrestaShop\PrestaShop\Adapter\SymfonyContainer::getInstance();
+if (class_exists('Cache')) {
+    Cache::clean('isLoggedBack*');
+}
+if (!$context->employee->isLoggedBack() && $container && $container->has('prestashop.security.admin.provider')) {
+    $adminProvider = $container->get('prestashop.security.admin.provider');
+    if (method_exists($adminProvider, 'loadUserByIdentifier')) {
+        $doctrineEmployee = $adminProvider->loadUserByIdentifier((string) $context->employee->email);
+        $token = new \Symfony\Component\Security\Core\Authentication\Token\UsernamePasswordToken(
+            $doctrineEmployee,
+            'main',
+            $doctrineEmployee->getRoles()
+        );
+        if ($container->has('security.token_storage')) {
+            $container->get('security.token_storage')->setToken($token);
+        }
+        if (!$context->employee->isLoggedBack() && $container->has('request_stack')) {
+            $session = new \Symfony\Component\HttpFoundation\Session\Session(
+                new \Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage()
+            );
+            $session->start();
+            $session->set('_security_main', serialize($token));
+            $request = \Symfony\Component\HttpFoundation\Request::create(
+                'http://127.0.0.1:8080/admin-dev/index.php?controller=AdminModules',
+                'GET',
+                array(),
+                array($session->getName() => $session->getId())
+            );
+            $request->setSession($session);
+            $container->get('request_stack')->push($request);
+        }
+    }
+}
+if (class_exists('Cache')) {
+    Cache::clean('isLoggedBack*');
+}
+check_native($context->employee->isLoggedBack(), 'Native Back Office admin employee session is authenticated');
 Configuration::updateValue('PS_MAIL_METHOD', 3); // core setting: never send email
 Configuration::updateValue('PS_SSL_ENABLED', 0); // isolated loopback HTTP only
 Configuration::updateValue('PS_SSL_ENABLED_EVERYWHERE', 0);

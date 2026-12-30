@@ -76,6 +76,33 @@ final class OrderMapper
             return false;
         }
 
+        // Terminal non-paid order guard (R8-A4-07): a cancelled, failed, or
+        // refunded order must never be reopened by any webhook action
+        // (including confirming/awaiting_payment followed by paid). Preserve
+        // the terminal state and record one idempotent private manual-review
+        // note when a payment arrives.
+        if ($this->isInTerminalNonPaidState($order)) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $invoiceId = $event->invoiceId() !== '' ? $event->invoiceId() : $this->scalar($row, 'paymos_invoice_id', '');
+                $marker = '[paymos-terminal-order-review:' . $invoiceId . ']';
+                $currentState = (int) $order['current_state'];
+                $note = 'Paymos: payment arrived for an order already in a terminal non-paid state (state #'
+                    . $currentState . '). Automatic reopen to paid was blocked; manual review required. Invoice: '
+                    . $invoiceId . ' ' . $marker;
+                if (!$this->prestashop->hasOrderNote($orderId, $marker)) {
+                    $this->prestashop->addOrderNote($orderId, $note);
+                }
+                $this->prestashop->log('Paymos blocked automatic paid transition for a terminal non-paid order.', array(
+                    'id_order' => $orderId,
+                    'invoice_id' => $invoiceId,
+                    'current_state' => $currentState,
+                    'event_type' => $event->type(),
+                ));
+            }
+
+            return false;
+        }
+
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
             // Never fall back to $row['amount'] / $row['currency']: a missing
             // current order total or currency must fail safe to manual review.
@@ -91,20 +118,24 @@ final class OrderMapper
                 $event->orderAmount(),
                 $event->orderCurrency()
             )) {
-                $this->prestashop->addOrderNote(
-                    $orderId,
-                    AmountGuard::mismatchSummary(
-                        $row['amount'],
-                        $row['currency'],
-                        $currentAmount === null ? '' : (string) $currentAmount,
-                        $currentCurrency,
-                        $event->orderAmount(),
-                        $event->orderCurrency()
-                    )
-                );
-                $this->prestashop->setOrderState($orderId, $this->prestashop->orderStateId('manual_review'));
+                $reviewStateId = $this->prestashop->orderStateId('manual_review');
+                $alreadyInReview = isset($order['current_state']) && (int) $order['current_state'] === (int) $reviewStateId;
+                if (!$alreadyInReview) {
+                    $this->prestashop->addOrderNote(
+                        $orderId,
+                        AmountGuard::mismatchSummary(
+                            $row['amount'],
+                            $row['currency'],
+                            $currentAmount === null ? '' : (string) $currentAmount,
+                            $currentCurrency,
+                            $event->orderAmount(),
+                            $event->orderCurrency()
+                        )
+                    );
+                    $this->prestashop->setOrderState($orderId, $reviewStateId);
+                }
 
-                throw new \RuntimeException('Paymos payment amount requires manual review.');
+                return false;
             }
         }
 
@@ -176,6 +207,31 @@ final class OrderMapper
             StatusMapper::ACTION_CONFIRMING,
             StatusMapper::ACTION_AWAITING_PAYMENT,
         ), true);
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     */
+    private function isInTerminalNonPaidState(array $order): bool
+    {
+        $currentState = isset($order['current_state']) ? (int) $order['current_state'] : 0;
+        if ($currentState <= 0) {
+            return false;
+        }
+
+        $pendingStateId = (int) $this->prestashop->orderStateId('pending');
+        if ($currentState === $pendingStateId) {
+            return false;
+        }
+
+        foreach (array('cancelled', 'failed', 'refunded') as $key) {
+            $stateId = (int) $this->prestashop->orderStateId($key);
+            if ($stateId > 0 && $stateId !== $pendingStateId && $currentState === $stateId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function stateIdForAction($action)

@@ -184,6 +184,7 @@ final class PrestaShopRefundNativeOracle
         if ($this->mailCrash) { throw new RuntimeException('smtp_ack_lost'); }
         return true;
     }
+    public function findInvoiceMapping(string $invoiceId): ?array { return $this->invoiceMapping($invoiceId); }
     public function invoiceMapping($invoiceId) { return array('id_order' => 42, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_123'); }
     public function log($message) { $this->logs[] = $message; }
 }
@@ -759,4 +760,98 @@ function test_prestashop_refund_database_disables_native_query_cache_and_fails_c
     assertFalseValue($nativeDb->cache, 'Lock ownership and recovery reads bypass native cache.');
     assertTrueValue($database->insert('ps_paymos_refund_intent', array('withdrawal_id' => null)), 'Native insert adapter uses the expected flags.');
     prestashop_refund_throws(static function () use ($database) { $database->execute('COMMIT'); }, 'refund_database_write_failed');
+}
+
+function test_prestashop_refund_foreign_invoice_ignored_and_ambiguous_mapping_rejected()
+{
+    $db = new PrestaShopRefundTestDb();
+    $store = new RefundIntentStore($db);
+    $native = new RefundNativePlatform($store);
+
+    // 0 rows -> findInvoiceMapping returns null while strict invoiceMapping still throws.
+    assertSameValue(null, $native->findInvoiceMapping('inv_foreign_001'), 'R8-A4-04: unknown invoice returns null.');
+    prestashop_refund_throws(static function () use ($native) {
+        $native->invoiceMapping('inv_foreign_001');
+    }, 'refund_invoice_mapping_ambiguous');
+
+    // 1 valid row -> returns the mapping row.
+    $validRow = array('id_order' => 42, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_local_1');
+    $db->tables['invoice'] = array($validRow);
+    assertSameValue($validRow, $native->findInvoiceMapping('inv_local_1'), 'Single valid mapping is returned.');
+
+    // Duplicate rows (count > 1) -> throws refund_invoice_mapping_ambiguous.
+    $db->tables['invoice'][] = array('id_order' => 43, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_dup_1');
+    $db->tables['invoice'][] = array('id_order' => 44, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_dup_1');
+    prestashop_refund_throws(static function () use ($native) {
+        $native->findInvoiceMapping('inv_dup_1');
+    }, 'refund_invoice_mapping_ambiguous');
+
+    // Non-positive id_order -> throws refund_invoice_mapping_ambiguous.
+    $db->tables['invoice'][] = array('id_order' => 0, 'project_id' => 'prj_123', 'environment' => 'sandbox', 'paymos_invoice_id' => 'inv_zero_order');
+    prestashop_refund_throws(static function () use ($native) {
+        $native->findInvoiceMapping('inv_zero_order');
+    }, 'refund_invoice_mapping_ambiguous');
+
+    $apiCalls = 0;
+    $adapter = new RefundAdapter(
+        $store,
+        $native,
+        static function () {
+            // Even without refund capability, a foreign refund must be ignored cleanly before capability/API checks.
+            return array('project_id' => 'prj_123', 'capabilities' => array(), 'refund_contract_version' => 1);
+        },
+        static function () use (&$apiCalls) {
+            $apiCalls++;
+            throw new RuntimeException('Foreign or ambiguous refund must not make API calls.');
+        }
+    );
+
+    // Foreign refund callback returns cleanly with 0 API calls and no stored unbound row.
+    $adapter->callback(array(
+        'withdrawal_id' => 'w_foreign_1',
+        'invoice_id' => 'inv_foreign_001',
+        'project_id' => 'prj_123',
+        'mode' => 'full',
+        'external_order_id' => 'other_app_order_1',
+        'is_test' => true,
+    ), 'sandbox');
+    assertSameValue(0, $apiCalls, 'R8-A4-04: foreign refund triggers zero API calls.');
+    assertSameValue(array(), $db->tables['unbound'] ?? array(), 'Foreign refund creates no unbound record.');
+
+    // Ambiguous duplicate mapping still rejects with zero API calls.
+    prestashop_refund_throws(static function () use ($adapter) {
+        $adapter->callback(array(
+            'withdrawal_id' => 'w_dup_1',
+            'invoice_id' => 'inv_dup_1',
+            'project_id' => 'prj_123',
+            'mode' => 'full',
+            'external_order_id' => 'dup_order_1',
+            'is_test' => true,
+        ), 'sandbox');
+    }, 'refund_invoice_mapping_ambiguous');
+
+    // Invalid id_order <= 0 mapping still rejects with zero API calls.
+    prestashop_refund_throws(static function () use ($adapter) {
+        $adapter->callback(array(
+            'withdrawal_id' => 'w_zero_1',
+            'invoice_id' => 'inv_zero_order',
+            'project_id' => 'prj_123',
+            'mode' => 'full',
+            'external_order_id' => 'zero_order_1',
+            'is_test' => true,
+        ), 'sandbox');
+    }, 'refund_invoice_mapping_ambiguous');
+
+    // Known local mapping with mismatched project_id still rejects scope conflict with zero API calls.
+    prestashop_refund_throws(static function () use ($adapter) {
+        $adapter->callback(array(
+            'withdrawal_id' => 'w_local_scope',
+            'invoice_id' => 'inv_local_1',
+            'project_id' => 'prj_other',
+            'mode' => 'full',
+            'external_order_id' => 'local_ext_1',
+            'is_test' => true,
+        ), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+    assertSameValue(0, $apiCalls, 'Ambiguous and scope-conflict refunds make zero API calls.');
 }

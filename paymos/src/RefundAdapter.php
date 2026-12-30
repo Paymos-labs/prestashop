@@ -314,7 +314,10 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $intent = $bound;
         }
         if ($intent === null) {
-            $mapping = $this->native->invoiceMapping($data['invoice_id']);
+            $mapping = $this->native->findInvoiceMapping($data['invoice_id']);
+            if ($mapping === null) {
+                return;
+            }
             if ($mapping['environment'] !== $environment
                 || (isset($data['project_id']) && $data['project_id'] !== $mapping['project_id'])) {
                 throw new \RuntimeException('refund_callback_scope_conflict');
