@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/prestashop-paymos",
-  "source_commit": "cc27b575070277109a1a930081c24b9818c409ae",
-  "version": "1.8.20"
+  "source_commit": "d2d63f028f1c55edc06fcefae78d0cc71a8458f0",
+  "version": "1.8.21"
 }

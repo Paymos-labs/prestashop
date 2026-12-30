@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.8.21] - 2026-12-30
+
+- fix(plugins): align PrestaShop native test with D8-07 and clear LearnPress Plugin Check warnings
+
 ## [1.8.20] - 2026-12-30
 
 - fix(plugins): resolve PrestaShop 8/9 canConfigure tab names and unblock Python/Java/LearnPress autorelease

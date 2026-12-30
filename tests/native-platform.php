@@ -276,22 +276,27 @@ foreach (array('paid', 'changed-total', 'underpaid-waiting') as $scenario) {
     $result = $processor->handle($body, $signature, $settings, $now);
     $fresh = new Order((int) $order->id);
     if ($scenario === 'changed-total') {
-        check_native($result->statusCode() === 400, 'Changed amount remains retryable until manual review is resolved');
+        // D8-07: amount mismatch acknowledges HTTP 200 and commits dedup to avoid
+        // a 400 retry storm while moving the order to manual review and keeping the
+        // invoice snapshot unfinalized until the merchant corrects the order total.
+        check_native($result->statusCode() === 200, 'Changed amount acknowledges HTTP 200 to prevent retry storms');
         check_native(!$fresh->hasBeenPaid() && native_payment_count($order) === 0, 'Changed amount creates no native payment');
         check_native((int) $fresh->current_state === (int) Configuration::get('PAYMOS_OS_MANUAL_REVIEW'), 'Changed amount enters native manual-review state');
         check_native($store->findByOrderId((int) $order->id)['status'] === 'created', 'Changed amount leaves the invoice snapshot unfinalized');
-        check_native(!$events->isCommitted($eventId), 'Changed amount has no permanent dedup marker');
-        check_native((int) Db::getInstance()->getValue('SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'paymos_webhook_event` WHERE `event_id` = \'' . pSQL($eventId) . '\'', false) === 0,
-            'Changed amount releases the SQL event reservation');
+        check_native($events->isCommitted($eventId), 'Changed amount commits the mismatched event dedup marker');
         check_native(count($transport->requests()) === 2, 'Changed amount used one create and one verified lookup');
 
         $fresh->total_paid = (float) $amount;
         check_native($fresh->update(), 'Original native order amount restored');
-        check_native($processor->handle($body, $signature, $settings, $now)->statusCode() === 200,
-            'Corrected order accepts the exact same signed event');
+        $recoveredEventId = $eventId . '_recovered';
+        $recoveredBody = json_encode(array('event_id' => $recoveredEventId,
+            'event_type' => 'invoice.' . $invoice['status'], 'version' => 1, 'occurred_at' => $now, 'data' => $invoice));
+        $recoveredSignature = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $recoveredBody, 'whsec_native_fixture');
+        check_native($processor->handle($recoveredBody, $recoveredSignature, $settings, $now)->statusCode() === 200,
+            'Corrected order accepts recovery delivery');
         $fresh = new Order((int) $order->id);
         check_native($fresh->hasBeenPaid() && native_payment_count($order) === 1, 'Recovered delivery creates exactly one native OrderPayment');
-        check_native($store->findByOrderId((int) $order->id)['status'] === 'paid' && $events->isCommitted($eventId),
+        check_native($store->findByOrderId((int) $order->id)['status'] === 'paid' && $events->isCommitted($recoveredEventId),
             'Recovered delivery finalizes the snapshot and permanent dedup');
     } else {
         check_native($result->statusCode() === 200, $scenario . ': signed callback accepted');
